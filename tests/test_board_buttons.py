@@ -43,6 +43,30 @@ class TestBoardButtons(unittest.TestCase):
     def snapshot(self, changes):
         self.page.evaluate("changes => {Object.assign(snapshot, changes); events.dispatchEvent(new Event('state'));}", changes)
 
+    def test_question_gate_shows_original_question_before_manager_answer(self):
+        self.snapshot({'discussion': False, 'can_chat': True, 'questions': [
+            {'id': 'Q1', 'from': 'critic', 'to': 'manager', 'status': 'passed_up',
+             'text': 'Should we rerun or preserve the result?\nA) Rerun\nB) Preserve'},
+            {'id': 'Q2', 'from': 'manager', 'to': 'human', 'status': 'open',
+             'parent': ['Q1'], 'text': 'I chose B: preserve the result.', 'options': []},
+        ]})
+        needs = self.page.locator('#needs')
+        expect(needs).to_contain_text('Should we rerun or preserve the result?')
+        expect(needs).to_contain_text('I chose B: preserve the result.')
+        text = needs.inner_text()
+        self.assertLess(text.index('Should we rerun'), text.index('I chose B'))
+        self.assertEqual(needs.locator('[data-qo]').count(), 0)
+
+    def test_question_gate_refreshes_text_and_options_without_new_id(self):
+        q = {'id': 'Q1', 'from': 'manager', 'to': 'human', 'status': 'open',
+             'text': '', 'options': [['A', 'Rerun']]}
+        self.snapshot({'discussion': False, 'can_chat': True, 'questions': [q]})
+        expect(self.page.locator('[data-qo="Q1"]')).to_have_text('A) Rerun')
+        q.update(text='Should we rerun the query?', options=[['B', 'Preserve']])
+        self.snapshot({'questions': [q]})
+        expect(self.page.locator('#needs')).to_contain_text('Should we rerun the query?')
+        expect(self.page.locator('[data-qo="Q1"]')).to_have_text('B) Preserve')
+
     def test_night_waits_for_state_not_just_post(self):
         night = self.page.locator('#night')
         night.click()

@@ -576,6 +576,7 @@ function renderNow(mg){  // the switches, and the status area: only the agents w
 }
 
 function qThread(qid){ const rows = {}; (D.chat||[]).filter(c => c.qid === qid).forEach(c => rows[c.id] = Object.assign(rows[c.id]||{}, c)); return Object.values(rows).map(fullC); }
+function qParents(q){ return (q.parent||[]).map(id => (D.questions||[]).find(p => p.id === id)).filter(p => p && p.text); }
 // the state carries chat messages clipped (c.len is the whole length); the whole text loads on request, cached
 function fullC(c){ const m = c.len > (c.text||'').length && msgCache.get('c:' + c.id); return m && m.text != null ? Object.assign({}, c, {text: m.text, len: 0}) : c; }
 const clipNote = c => c.len > (c.text||'').length ? `<button class="more" data-chatfull="${esc(c.id)}">Show the whole message (${Math.round(c.len/1000)}k characters)</button>` : '';
@@ -584,7 +585,7 @@ function renderNeeds(mg){
   const g = pendingGate() || D.discussion_applying ? null : mg.gate, mine = (D.questions||[]).filter(q => q.status === 'open' && q.to === 'human' && !D.discussion_applying && !QA[q.id] && !qThread(q.id).some(c => c.settle && c.status === 'running'));  // settled ones leave; so does one the manager is writing up
   const threads = Object.fromEntries(mine.map(q => [q.id, qThread(q.id)]));
   const revs = (D.review_files||[]).filter(r => r.status === 'written' && r.exists);  // B9: a review file to comment in
-  const job = mg.job, dp = D.discussion_progress||{}, sig = JSON.stringify([D.discussion_supported, D.discussion_applying, dp, mg.discussion_saved, mg.discussion_error, job && job.since, g && g.key, discussWanted(), !!(mg.discussion_batch||{}).gate, mine.map(q => q.id), QA, D.can_chat, Object.values(threads).map(t => t.map(c => c.id + c.status)), revs.map(r => r.path)]);
+  const job = mg.job, dp = D.discussion_progress||{}, sig = JSON.stringify([D.discussion_supported, D.discussion_applying, dp, mg.discussion_saved, mg.discussion_error, job && job.since, g && [g.key, g.kind, g.title, g.text, g.summary], discussWanted(), !!(mg.discussion_batch||{}).gate, mine.map(q => [q.id, q.from, q.asked_at, q.text, q.options, q.assumption, qParents(q).map(p => [p.id, p.text])]), QA, D.can_chat, Object.values(threads).map(t => t.map(c => c.id + c.status)), revs.map(r => r.path)]);
   const el = $('needs'); if (el._sig === sig) return; el._sig = sig;
   const typed = {}; el.querySelectorAll('textarea,input').forEach(x => { if (x.id) typed[x.id] = x.value; });
   if (!g && !mine.length && !job && !revs.length && !D.discussion_applying && !mg.discussion_saved && !mg.discussion_error){ el.innerHTML = ''; return; }
@@ -626,9 +627,11 @@ function renderNeeds(mg){
   }
   mine.forEach(q => {
     const th = threads[q.id], busy = th.some(c => c.status === 'running'), settling = th.some(c => c.settle);
-    const done = QA[q.id];
-    h += `<div class="q"><div class="ink2" style="font-size:12px">${esc(q.id)} · from ${esc(called(q.from))} · ${tm(q.asked_at)} · the run keeps going meanwhile</div>
-      <div class="md">${md(qtext(q.text))}</div>` +
+    const done = QA[q.id], parents = qParents(q);
+    h += `<div class="q"><div class="ink2" style="font-size:12px">${esc(q.id)} · from ${esc(called(q.from))} · ${tm(q.asked_at)} · the run keeps going meanwhile</div>` +
+      parents.map(p => `<div class="rec"><div class="k">Question being answered · ${esc(p.id)}</div><div class="md">${md(qtext(p.text))}</div></div>`).join('') +
+      (parents.length ? `<div class="k">${esc(called(q.from))}'s response</div>` : '') +
+      `<div class="md">${md(qtext(q.text))}</div>` +
       (forMe(q.assumption) ? `<div class="rec"><div class="k">${esc(called(q.from))}'s recommendation</div><div class="md">${md(forMe(q.assumption))}</div></div>` : '');
     if (th.length) h += '<div class="qthread">' + th.map(c => c.role === 'human'
         ? `<div class="cm me"><div class="w" style="text-align:right">you · ${tm(c.ts)}${c.settle ? ' · settle' : ''}</div><div class="b">${md(c.text)}${clipNote(c)}</div></div>`
