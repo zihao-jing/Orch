@@ -73,6 +73,44 @@ class EngineTest(unittest.TestCase):
                 self.assertEqual(len(cli.sent), 2)
                 engine.close()
 
+    def test_board_confirms_saved_chat_before_delivery_and_retries_only_once(self):
+        cli, worker = self.cli()
+        engine = self.engine([worker])
+        stop, holding, release = threading.Event(), threading.Event(), threading.Event()
+        ready = threading.Event()
+        command = C.Chat(worker.id, self.clock.now(), "single-click", text="hello")
+        transmit = engine._transmit
+
+        def slow_send(mid):
+            holding.set()
+            release.wait(4)
+            return transmit(mid)
+
+        step = engine.step
+        def signalled_step():
+            ready.set()
+            return step()
+
+        with patch.object(engine, "_transmit", slow_send), patch.object(engine, "step", signalled_step):
+            loop = threading.Thread(target=engine.run, args=(stop,))
+            loop.start()
+            try:
+                self.assertTrue(ready.wait(2))
+                reply = engine.submit_dashboard(command)
+                self.assertTrue(holding.wait(2))
+                msg = reply["confirmed"]["message"]
+                self.assertEqual((msg["body"], msg["status"]), ("hello", "waiting"))
+                self.assertNotIn("rendered", msg)
+                self.assertFalse(cli.sent)
+                release.set()
+                retry = engine.submit_dashboard(command)
+                self.assertEqual(msg["id"], retry["confirmed"]["message"]["id"])
+                self.assertEqual(len(cli.sent), 1)
+            finally:
+                release.set()
+                stop.set()
+                loop.join(5)
+
     def test_activity_is_readable_while_a_turn_is_running(self):
         cli, worker = self.cli()
         cli.script(Reply("", after=5))

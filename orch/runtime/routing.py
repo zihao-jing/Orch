@@ -223,8 +223,8 @@ def _chat(snap: Snapshot, cmd: Chat) -> List[Action]:
         m.via_cli = True
         out.add(Send, m)
     else:
-        out.add(Send, out.message(USER, a.id, cmd.text.strip(), trigger=Trigger.USER_CHAT))
-    out.actions.append(CommandReply(cmd.id))
+        m = out.add(Send, out.message(USER, a.id, cmd.text.strip(), trigger=Trigger.USER_CHAT))
+    out.actions.append(CommandReply(cmd.id, data={} if isinstance(cmd, CriticTell) else {"message_id": m.id}))
     return out.actions
 
 

@@ -129,6 +129,8 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .banner { padding: 10px 13px; border-radius: 8px; margin-bottom: 14px; background: var(--surface); }
 .banner.lost { background: var(--danger-bg); color: var(--danger); font-weight: 650; }
 .banner.note { display: flex; gap: 8px; align-items: center; background: var(--warn-bg); color: var(--warn); }
+.switch-note .t, .agent-detail .agent-when { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.switch-note button { flex: none; }
 .banner .t { flex: 1; }
 .banner.info { background: var(--accent-wash); color: var(--accent); }
 .terminal-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -186,7 +188,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .assignment-preview { min-width: 0; overflow: hidden; white-space: nowrap; }
 .agent-name { font-weight: 650; white-space: nowrap; }
 .agent-role { font-size: 11px; color: var(--mute); }
-.agent-state { margin-left: auto; color: var(--mute); font-size: 12px; white-space: nowrap; }
+.agent-state { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-left: auto; color: var(--mute); font-size: 12px; white-space: nowrap; }
 .agent-state .agent-last-active { color: var(--mute); font-size: 11px; font-variant-numeric: tabular-nums; }
 .agent-state .agent-last-active::before { content: " · "; }
 .status-row-writing .agent-state { color: var(--accent); }

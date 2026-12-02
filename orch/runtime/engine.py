@@ -40,6 +40,8 @@ class Engine:
         self.adapters: Dict[str, C.Adapter] = {}
         self._lock = threading.RLock()
         self._commands: SimpleQueue = SimpleQueue()
+        self._board_guard = threading.Lock()
+        self._board_active = False
         self._smoked: SimpleQueue = SimpleQueue()
         self._audited: SimpleQueue = SimpleQueue()  # (record) from the audit thread
         self._audit_stop = threading.Event()
@@ -186,6 +188,10 @@ class Engine:
                 self._audit_done(record)
                 happened = True
             for name, adapter in list(self.adapters.items()):
+                if not self._commands.empty():
+                    happened = self._read_commands() or happened
+                    if self._stop_requested:
+                        return True
                 if self.adapters.get(name) is adapter:
                     happened = self._drain(name, adapter) or happened
             happened = self._reconcile_lifecycle() or happened
@@ -203,9 +209,18 @@ class Engine:
             return self._flush_sends() or happened
 
     def run(self, stop_event: threading.Event) -> None:
-        while not (stop_event.is_set() or self._stop_requested or self._closed):
-            if not self.step():
-                stop_event.wait(0.2)
+        with self._board_guard:
+            self._board_active = True
+        try:
+            while not (stop_event.is_set() or self._stop_requested or self._closed):
+                if not self.step():
+                    stop_event.wait(0.2)
+        finally:
+            with self._lock, self._board_guard:
+                self._board_active = False
+                while not self._commands.empty():
+                    _, future, _ = self._commands.get_nowait()
+                    future.set_exception(RuntimeError("the engine is stopping"))
         if self._stop_requested:
             self.close()
 
@@ -232,12 +247,25 @@ class Engine:
     def dashboard_state(self) -> Dict[str, Any]:
         return self.state(dashboard=True)
 
+    def submit_dashboard(self, command: C.UserCommand) -> Dict[str, Any]:
+        # Queue under a separate guard so the engine can see a click between adapter polls.
+        if type(command) in (C.DiscussionStart, C.DiscussionApply, C.DiscussionEnd, C.SetNight, C.Chat, C.GateAnswer):
+            with self._board_guard:
+                if self._board_active:
+                    future = Future()
+                    self._commands.put((command, future, True))
+                else:
+                    future = None
+            if future is not None:
+                return future.result()
+        return self.submit(command)
+
     def submit(self, command: C.UserCommand) -> Dict[str, Any]:
         future: Future = Future()
         with self._lock:
             if self._closed or self._stop_requested:
                 raise RuntimeError("the engine is closed")
-            self._commands.put((command, future))
+            self._commands.put((command, future, False))
             self._attempted.clear()
             self._read_commands()
         return future.result()
@@ -316,10 +344,34 @@ class Engine:
     def _reply_path(self, command_id: str) -> Path:
         return self._command_dir() / "replies" / (hashlib.sha256(command_id.encode()).hexdigest() + ".json")
 
-    def _command(self, command: C.UserCommand) -> Dict[str, Any]:
+    def _command(self, command: C.UserCommand, confirm: Optional[Future] = None) -> Dict[str, Any]:
+        gates = ()
+        if confirm is not None and isinstance(command, (C.DiscussionApply, C.GateAnswer)):
+            gates = [g.id for g in self.store.snapshot().open_gates()]
         self._event(command)
+        if confirm is not None:
+            reply = self._saved_reply(command)
+            if reply.get("ok"):
+                snap = self.store.snapshot()
+                update = {"run": snap.run.id, "at": snap.now}
+                if isinstance(command, C.SetNight):
+                    update["night"] = snap.night
+                if isinstance(command, (C.DiscussionStart, C.DiscussionApply, C.DiscussionEnd)):
+                    update["discussion"] = C.to_dict(snap.discussions.get(command.agent))
+                if isinstance(command, (C.DiscussionApply, C.GateAnswer)):
+                    update["closed_gates"] = [gid for gid in gates if gid in snap.gates and snap.gates[gid].closed]
+                if type(command) is C.Chat:
+                    msg = self.store.message(reply["data"].get("message_id", ""))
+                    if msg is not None:
+                        update["message"] = C.to_dict(msg)
+                        update["message"].pop("rendered", None)
+                reply["confirmed"] = update
+            confirm.set_result(reply)
         self._reconcile_lifecycle()
         self._flush_sends()
+        return reply if confirm is not None else self._saved_reply(command)
+
+    def _saved_reply(self, command: C.UserCommand) -> Dict[str, Any]:
         path = self._reply_path(command.id)
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
@@ -343,15 +395,20 @@ class Engine:
                 break
         while True:
             try:
-                command, future = self._commands.get_nowait()
+                command, future, early = self._commands.get_nowait()
             except Empty:
                 break
             try:
                 if self._stop_requested:
                     raise RuntimeError("the engine is closing")
-                future.set_result(self._command(command))
+                reply = self._command(command, future if early else None)
+                if not early:
+                    future.set_result(reply)
             except Exception as exc:
-                future.set_exception(exc)
+                if not future.done():
+                    future.set_exception(exc)
+                else:
+                    raise  # The reply was committed; let normal engine recovery handle a later failure.
             happened = True
         return happened
 

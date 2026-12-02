@@ -17,6 +17,8 @@
   const detail = new Map();
   let timeline = { rows: [], remaining: 0, limit: L.MESSAGE_PAGE, busy: false, queued: false };
   let headVersion = "";
+  const discussionChanges = new Map();
+  let receipts = []; // Committed changes newer than the last server snapshot.
   const applyingTalk = new Map(), sendingTalk = new Set(), acknowledgedTalk = new Map();
   let who = "manager";          // the talk panel's recipient
   let seenSeq = null, modalRefresh = null;
@@ -218,6 +220,20 @@
       if (batch) return reply; // The batch reports progress and refreshes the board once.
       if (reply.queued) toast("Sent to the Orch that runs this project.");
       else if (reply.shown) toast(reply.shown); else if (reply.ok === false) toast(reply.error || "That did not work.");
+      if (reply.ok && !reply.queued && reply.confirmed && S && !old && S.run.id === reply.confirmed.run) {
+        const receipt = {...reply.confirmed, agent: body.agent};
+        if (receipt.at >= S.now) {
+          receipts.push(receipt);
+          receipts.sort((a,b) => a.at - b.at);
+          receipts.forEach(applyReceipt);
+        }
+        const m = receipt.message;
+        if (m && talkPage?.who === m.recipient && talkPage.run === receipt.run) {
+          (talkPage.confirmed ||= new Map()).set(m.id, m);
+          mergeConfirmed(talkPage);
+        }
+        renderHeader(); renderNeeds(); renderTalk();
+      }
       loadState();
       return reply;
     } finally { busy(btn, false); }
@@ -236,13 +252,44 @@
   let lostTimer = 0;
   function lostSoon() { if (!lostTimer) lostTimer = setTimeout(() => { lostTimer = 0; setLost(true); }, LOST_AFTER); }
   function found() { clearTimeout(lostTimer); lostTimer = 0; setLost(false); }
+  function applyReceipt(r) {
+    if ("night" in r) S.night = r.night;
+    if ("discussion" in r) {
+      if (r.discussion) S.discussions[r.agent] = r.discussion;
+      else delete S.discussions[r.agent];
+      const change = discussionChanges.get(r.agent);
+      if (change && change.start === !!r.discussion) {
+        clearTimeout(change.timer); discussionChanges.delete(r.agent);
+      }
+    }
+    for (const id of r.closed_gates || []) if (S.gates[id]) S.gates[id].closed ||= true;
+    if (r.message && !S.message_version) S.messages[r.message.id] ||= r.message;
+  }
+  function mergeConfirmed(view) {
+    if (!view.confirmed?.size) return;
+    const ids = new Set(view.rows.map(m => m.id));
+    const merged = [...view.rows, ...Array.from(view.confirmed.values()).filter(m => !ids.has(m.id))];
+    merged.sort((a,b) => a.seq - b.seq);
+    if (merged.length > view.limit) view.more = true;
+    view.rows = merged.slice(-view.limit);
+  }
   let loading = false, again = false;
   async function loadState() {
     if (loading) { again = true; return; }
     loading = true;
     try {
       const j = await getJson("api/state?view=board");
-      S = j; offset = (j.now || Date.now() / 1000) - Date.now() / 1000;
+      S = j;
+      receipts = receipts.filter(r => r.run === j.run.id && r.at > j.now);
+      receipts.forEach(applyReceipt);
+      for (const [agent, change] of discussionChanges) {
+        const disc = S.discussions?.[agent];
+        if (S.run.id !== change.run || (change.start ? !!disc : disc?.started !== change.started || !disc)) {
+          clearTimeout(change.timer);
+          discussionChanges.delete(agent);
+        }
+      }
+      offset = (j.now || Date.now() / 1000) - Date.now() / 1000;
       found();
       if (!old) {
         render();
@@ -495,7 +542,7 @@
         agentStatusDot(a, jobs),
         h("span", { class: "agent-name" }, name),
         role.toLowerCase() !== name.toLowerCase().replace(/[ -]?\d+$/, "") ? h("span", { class: "agent-role" }, role) : null,
-        h("span", { class: "agent-state" }, agentSummaryState(a), lastActivity(a)),
+        h("span", { class: "agent-state", title: agentSummaryState(a) }, agentSummaryState(a), lastActivity(a)),
         a.waiting ? h("span", { class: "agent-count", title: a.waiting + " message(s) wait for " + name }, String(a.waiting)) : null);
     const tags = L.agentTags(a, S), assignment = assignmentText(a);
     panel.append(h("div", { class: "agent-meta" },
@@ -1211,7 +1258,11 @@
         view.more = merged.length > view.limit || (page.more && (overlap <= 0 || view.more));
         view.rows = merged.slice(-view.limit);
       }
-      if (!older) view.version = version;
+      if (!older) {
+        for (const m of head) view.confirmed?.delete(m.id);
+        view.version = version;
+      }
+      mergeConfirmed(view);
       view.error = false;
     } catch (e) { view.error = true; }
     finally {
@@ -1268,6 +1319,7 @@
     $("talk-h").textContent = "Talk to";
     if (applyingTalk.has(who) && (!disc || disc.started !== applyingTalk.get(who) || disc.phase !== "open")) applyingTalk.delete(who);
     const applying = applyingTalk.has(who) || disc?.phase === "applying";
+    const changing = discussionChanges.has(who);
     const sending = sendingTalk.has(who);
     busy($("talksend"), sending);
     $("talksend").textContent = sending ? "Sending…" : "Send";
@@ -1279,10 +1331,10 @@
       : waiting && !live ? (latest.holds?.length ? L.messageStatus(latest) : "Waiting for " + nm(who) + "…") : "";
     if ($("talkstatus").textContent !== status) $("talkstatus").textContent = status;
     const isLead = a.role === "manager" || a.role === "critic";
-    paint($("talkacts"), JSON.stringify([isLead, !!disc, applying, who, S.run && S.run.project]), () => [
-      isLead && disc ? [h("button", { type: "button", class: "sm ok", disabled: applying, "aria-busy": String(applying), on: { click: applyDiscussion } }, applying ? "Applying…" : "Apply discussion"),
-        h("button", { type: "button", class: "sm", disabled: applying, on: { click: endDiscussion } }, "End without applying")] : null,
-      isLead && !disc ? h("button", { type: "button", class: "sm", title: "Messages to other agents wait until you apply the discussion", on: { click: act("DiscussionStart", { agent: who }) } }, "Discuss") : null,
+    paint($("talkacts"), JSON.stringify([isLead, !!disc, applying, changing, who, S.run && S.run.project]), () => [
+      isLead && disc ? [h("button", { type: "button", class: "sm ok", disabled: applying || changing, "aria-busy": String(applying), on: { click: applyDiscussion } }, applying ? "Applying…" : "Apply discussion"),
+        h("button", { type: "button", class: "sm", disabled: applying || changing, "aria-busy": String(changing), on: { click: endDiscussion } }, changing ? "Ending…" : "End without applying")] : null,
+      isLead && !disc ? h("button", { type: "button", class: "sm", title: "Messages to other agents wait until you apply the discussion", disabled: changing, "aria-busy": String(changing), on: { click: () => changeDiscussion(who, true) } }, changing ? "Starting…" : "Discuss") : null,
       a.id && (isLead || a.role === "worker") ? terminalLink(a) : null,
     ]);
     paint($("talkinfo"), JSON.stringify([!!disc, disc && disc.phase, who]), () =>
@@ -1302,8 +1354,26 @@
     else applyingTalk.delete(agent);
     renderTalk();
   }
+  async function changeDiscussion(agent, start) {
+    if (discussionChanges.has(agent) || start === !!S.discussions[agent]) return;
+    const change = { start, run: S.run.id, started: S.discussions[agent]?.started };
+    discussionChanges.set(agent, change);
+    renderTalk();
+    const r = await cmd(start ? "DiscussionStart" : "DiscussionEnd", { agent });
+    if (discussionChanges.get(agent) !== change) return; // A snapshot already confirmed it.
+    if (r?.ok) {
+      // A queued command can be refused later. Never leave the button disabled indefinitely.
+      change.timer = setTimeout(() => {
+        if (discussionChanges.get(agent) !== change) return;
+        discussionChanges.delete(agent);
+        toast("The board hasn't confirmed the discussion change for " + nm(agent) + ".");
+        loadState(); renderTalk();
+      }, 30000);
+    } else { discussionChanges.delete(agent); renderTalk(); }
+  }
   async function endDiscussion() {
-    if (await confirmBox("End the discussion?", "Drafts are dropped. Messages that came in stay.", "End it")) cmd("DiscussionEnd", { agent: who });
+    const agent = who, started = S.discussions[agent]?.started;
+    if (await confirmBox("End the discussion?", "Drafts are dropped. Messages that came in stay.", "End it") && S.discussions[agent]?.started === started) changeDiscussion(agent, false);
   }
   async function sendTalk() {
     const agent = who, input = $("talkin"), value = input.value, text = value.trim();
@@ -1314,7 +1384,7 @@
     try {
       const r = await cmd("Chat", { agent, text });
       if (r?.ok) {
-        acknowledgedTalk.set(agent, previous);
+        if (!r.queued) acknowledgedTalk.set(agent, previous);
         if (drafts["talk:" + agent] === value) clearDraft("talk:" + agent);
         if (who === agent && input.value === value) input.value = "";
       }
@@ -1392,7 +1462,7 @@
       const body = [h("p", {}, h("b", {}, "Current model "), h("span", { title: current }, current))];
       if (a.switch) {
         const status = L.switchStatus(a, S);
-        body.push(h("div", { class: "banner note" }, h("div", { class: "t" }, status + ": " + (a.switch.target.label || "the new model") +
+        body.push(h("div", { class: "banner note switch-note" }, h("div", { class: "t" }, status + ": " + (a.switch.target.label || "the new model") +
           (a.switch.error ? " · " + a.switch.error : "")),
           a.switch.step === "pending" && !a.switch.forced ? h("button", { type: "button", class: "sm", on: { click: act("ForceSwitch", { agent: id }) } }, "Switch now") : null));
       }
@@ -1603,7 +1673,14 @@
         menu.open = false;
       });
     });
-    $("nightbtn").addEventListener("click", ev => cmd("SetNight", { on: !(S && S.night) }, ev.currentTarget));
+    $("nightbtn").addEventListener("click", async ev => {
+      const btn = ev.currentTarget;
+      if (!S || btn.disabled) return;
+      const on = !S.night;
+      btn.textContent = on ? "Turning on…" : "Turning off…";
+      try { await cmd("SetNight", { on }, btn); }
+      finally { btn.textContent = "Night mode"; }
+    });
     $("stopbtn").addEventListener("click", stopStart);
     $("updatebtn").addEventListener("click", updateOrch);
     $("runsbtn").addEventListener("click", runs);

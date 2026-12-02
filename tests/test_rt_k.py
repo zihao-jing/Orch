@@ -530,8 +530,11 @@ global.SC = {
     await new Promise(r => setTimeout(r, 20)); await settle();
     assert.ok($('lost').hidden, 'a reconnect that works in time shows nothing');
   },
-  async header({assert, $, byText, click, lastPost, posts}) {
+  async header({assert, $, byText, click, lastPost, posts, getState, setReply}) {
+    setReply(() => ({ok:true, confirmed:{run:getState().run.id, at:getState().now + 1, night:true}}));
     await click($('nightbtn')); assert.deepStrictEqual([lastPost().type, lastPost().on], ['SetNight', true]);
+    assert.strictEqual($('nightbtn').attrs['aria-pressed'], 'true');
+    setReply(() => ({ok:true}));
     await click($('addworker')); assert.ok($('dlg').open);   // the model to start it on
     await click(byText($('dlg-a'), 'Add workers')); assert.strictEqual(lastPost().type, 'WorkerAdd');
     await click($('stopbtn')); assert.ok($('dlg').open);
@@ -596,13 +599,23 @@ global.SC = {
     assert.strictEqual(posts.length, 2); assert.strictEqual(lastPost().jobs, 'stop');
     assert.notStrictEqual(posts[0].id, posts[1].id);
   },
-  async talk({assert, $, click, lastPost, type, byText, clipboard}) {
+  async talk({assert, $, click, lastPost, type, byText, clipboard, getState, refresh, posts, setReply, settle}) {
     await click($('talkbtn')); assert.ok(!$('talk').hidden);
     assert.ok($('talklog').textContent.includes('Hello manager'));
     type($('talkin'), 'please continue'); await click($('talksend'));
     assert.deepStrictEqual([lastPost().type, lastPost().agent, lastPost().text], ['Chat', 'manager', 'please continue']);
     assert.strictEqual($('talkin').value, '');
-    await click(byText($('talkacts'), 'Discuss')); assert.deepStrictEqual([lastPost().type, lastPost().agent], ['DiscussionStart', 'manager']);
+    let finish;
+    setReply(() => new Promise(r => { finish = r; }));
+    const discuss = byText($('talkacts'), 'Discuss');
+    await click(discuss); await click(discuss);
+    assert.ok(byText($('talkacts'), 'Starting…').disabled);
+    assert.strictEqual(posts.filter(b => b.type === 'DiscussionStart').length, 1);
+    finish({ok: true, queued: true}); await settle();
+    assert.ok(byText($('talkacts'), 'Starting…').disabled);
+    getState().discussions.manager = {phase: 'open', started: 9000}; await refresh();
+    assert.ok(byText($('talkacts'), 'Apply discussion'));
+    assert.deepStrictEqual([lastPost().type, lastPost().agent], ['DiscussionStart', 'manager']);
     const terminal = byText($('talkacts'), 'Terminal');
     assert.strictEqual(terminal.attrs.title, 'orch terminal demo manager');
     await click(terminal);

@@ -256,7 +256,7 @@ class Board:
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             return 400, {"ok": False, "error": str(e)[:200] or "bad command"}
         try:
-            reply = self.runtime.submit(cmd)
+            reply = getattr(self.runtime, "submit_dashboard", self.runtime.submit)(cmd)
         except Exception:
             return 500, {"ok": False, "error": "the command failed"}
         if reply.get("text") and not reply.get("shown"):
