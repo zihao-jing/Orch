@@ -74,7 +74,7 @@ import re
 import typing
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from enum import Enum
-from typing import Any, ClassVar, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Type, TypeVar, Union
+from typing import Any, ClassVar, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple, Type, TypeVar, Union
 
 CONTRACT_VERSION = 1
 
@@ -923,6 +923,7 @@ class Gate:
     answer: Optional[Answer] = None
     withdrawn: bool = False  # closed by Orch without an answer
     sent_in: str = ""  # [engine] the message that carried its answer (Message.gates)
+    context: Optional[List[Tuple[str, str]]] = None  # (sender, body) of team messages received by the asking turn
 
     @property
     def is_open(self) -> bool:
@@ -1160,6 +1161,10 @@ class Snapshot:
 
     def open_gates(self, answer_only: bool = False) -> List[Gate]:
         return [g for g in self.gates.values() if g.is_open and (g.is_answer_gate or not answer_only)]
+
+    def question_context(self, manager: str, messages: Iterable[Message]) -> List[Tuple[str, str]]:
+        return [(m.sender, m.body) for m in messages if m.recipient == manager and m.body.strip()
+                and m.sender in self.agents and self.agents[m.sender].role in (Role.CRITIC, Role.WORKER)]
 
     def waiting_for(self, agent: str) -> List[Message]:
         return [m for m in self.messages.values()
@@ -2260,6 +2265,11 @@ def public_state(snap: Snapshot, *, dashboard: bool = False) -> Dict[str, Any]:
         d["message_version"] = revision.hexdigest()
     else:
         d = to_dict(snap)
+    for g in snap.open_gates():
+        if g.kind == GateKind.QUESTION and g.context is None and g.source_turn:
+            # Older gates only recorded the turn. Recover its inputs while those messages are still in the snapshot.
+            inputs = (m for m in snap.messages.values() if m.reply_turn == g.source_turn)
+            d["gates"][g.id]["context"] = to_dict(snap.question_context(g.agent, inputs))
     for aid, a in snap.agents.items():
         p = d["agents"][aid]
         p["choice"], p["choices"] = a.choice.public(), [c.public() for c in a.choices]

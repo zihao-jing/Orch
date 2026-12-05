@@ -25,6 +25,27 @@ class TestOpening(unittest.TestCase):
         assert_none(self, acts, HoldDecision)
         self.assertEqual(len(acts), 1)
 
+    def test_question_keeps_the_team_messages_from_its_turn(self):
+        critic = message("c", "manager", "critic", "Should we rerun?\nA) Rerun\nB) Preserve")
+        worker = message("w", "manager", "worker-1", "A rerun takes an hour.")
+        snap = snapshot(critic, worker, message("notice", "manager"), message("earlier", "manager", "critic"))
+        s, ev = manager_reply(snap, "<question>I chose B: preserve the result.</question>",
+                              started_by=["c", "notice"], joined=["w"])
+        g = assert_has(self, decide(G, s, ev), OpenGate).gate
+        self.assertEqual(g.context, [("critic", critic.body), ("worker-1", worker.body)])
+        # Still available after saving, resuming and archiving the original messages.
+        saved = snapshot(C.from_dict(Gate, C.to_dict(g)))
+        self.assertEqual(C.public_state(saved, dashboard=True)["gates"][g.id]["context"],
+                         [["critic", critic.body], ["worker-1", worker.body]])
+
+    def test_saved_question_recovers_context_from_its_recorded_turn(self):
+        g = gate("q", source_turn="manager-turn")
+        prompt = message("c", "manager", "critic", "Which result?", reply_turn=g.source_turn)
+        snap = snapshot(g, prompt, message("other", "manager", "worker-1", reply_turn="other-turn"))
+        for dashboard in (False, True):
+            self.assertEqual(C.public_state(snap, dashboard=dashboard)["gates"][g.id]["context"],
+                             [["critic", prompt.body]])
+
     def test_GATE_6_GATE_9_pause_always_opens_a_gate(self):
         s, ev = manager_reply(snapshot(), "<pause>Need the user.</pause>")
         g = assert_has(self, decide(G, s, ev), OpenGate, gate__kind=GateKind.PAUSE).gate

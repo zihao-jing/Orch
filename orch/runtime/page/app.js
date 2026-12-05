@@ -422,6 +422,9 @@
   }
   function gateCard(g) {
     const key = "gate:" + g.id, box = h("div", { class: "gate" });
+    for (const [sender, body] of g.context || []) {
+      box.append(h("div", { class: "rec" }, h("div", { class: "k" }, "From " + nm(sender)), md(body)));
+    }
     box.append(h("div", { class: "k" }, L.GATE_KIND[g.kind] || "Needs you", g.agent ? " - " + nm(g.agent) : ""));
     const w = L.shownOf(g.words);
     if (g.kind === "plan") {

@@ -38,6 +38,10 @@ def _manager_reply(snap: Snapshot, ev: TurnEnded, prior: Sequence[Action]) -> Li
     reply, acts, n = turn.reply, [], 0
     ms = snap.milestone
     opened = 0
+    context = []
+    if reply.questions and not snap.night:
+        inputs = (snap.messages[i] for i in turn.started_by + turn.joined if i in snap.messages)
+        context = snap.question_context(ev.agent, inputs)
     for q in reply.questions:
         gid = new_id(NAME, ev, n)
         n += 1
@@ -45,7 +49,7 @@ def _manager_reply(snap: Snapshot, ev: TurnEnded, prior: Sequence[Action]) -> Li
             acts.append(RecordDecision(_night_text(q.text, q.options), ev.agent, turn.id))
             continue
         acts.append(OpenGate(Gate(gid, GateKind.QUESTION, q.text, None, list(q.options), ev.at, 0.0, ev.agent,
-                                  None, turn.id, ms.id if ms and reply.decision else "", reply.summary)))
+                                  None, turn.id, ms.id if ms and reply.decision else "", reply.summary, context=context)))
         opened += 1
     pauses = list(reply.pauses) + ([""] if reply.decision == Decision.PAUSE and not reply.pauses else [])
     for text in pauses:  # every pause opens a pause gate (GATE-9); `decision PAUSE` works the same (MS-8)

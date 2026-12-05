@@ -483,6 +483,19 @@ global.SC = {
     await click(byText($('needs'), 'Send answer'));
     assert.strictEqual(lastPost().text, 'my own answer');
   },
+  async questionContext({assert, $, buttons, getState, refresh}) {
+    const g = getState().gates.gq, needs = $('needs');
+    const original = 'Should we rerun or preserve the result?';
+    g.context = [['critic', original + '\nA) Rerun\nB) Preserve']];
+    g.text = 'I chose B: preserve the result.';
+    g.options = [];
+    await refresh();
+    const card = needs.all().find(el => el.className === 'gate' && el.textContent.includes(g.text));
+    assert.ok(card && card.textContent.includes(original));
+    assert.ok(card.textContent.indexOf(original) < card.textContent.indexOf(g.text));
+    assert.ok(card.textContent.includes('A) Rerun') && card.textContent.includes('B) Preserve'));
+    assert.deepStrictEqual(buttons(card).map(b => b.textContent), ['Send answer']);
+  },
   async approveGates({assert, $, byText, click, lastPost, posts}) {
     await click(byText($('needs'), 'Approve'));
     assert.strictEqual(lastPost().approve, true);
@@ -495,15 +508,20 @@ global.SC = {
     assert.strictEqual(lastPost().type, 'GateAnswer'); assert.strictEqual(lastPost().gate_id, 'gp');
     assert.strictEqual(lastPost().option, undefined);
   },
-  async typedTextSurvivesUpdate({assert, $, type, refresh, getState, setState, doc}) {
+  async typedTextSurvivesUpdate({assert, $, type, refresh, getState, setState, doc, byText, click, lastPost}) {
     const ta = () => $('needs').all().find(e => e.tagName === 'TEXTAREA');
     type(ta(), 'half written');
     ta().focus();
-    const s = getState(); s.rev = (s.rev || 0) + 1; s.rounds = 99; s.gates.gq.text = 'A changed question';
+    const s = getState(); s.rev = (s.rev || 0) + 1; s.gates.gq.text = 'A changed question';
+    s.gates.gq.options = ['Rerun', 'Preserve'];
     setState(s); await refresh();
     assert.strictEqual(ta().value, 'half written');
     assert.ok($('needs').textContent.includes('A changed question'));
     assert.strictEqual(doc.activeElement, ta(), 'focus kept');
+    assert.ok(!byText($('needs'), 'Yes'));
+    await click(byText($('needs'), 'Preserve'));
+    assert.strictEqual(lastPost().gate_id, 'gq');
+    assert.strictEqual(lastPost().option, 1);
   },
   async lostConnection({assert, $, sources, settle, setFail}) {
     assert.ok($('lost').hidden);
@@ -1080,6 +1098,9 @@ class TestSmoke(unittest.TestCase):
 
     def test_UI_3_question_free_text(self):
         self.run_scenario("gateText")
+
+    def test_question_shows_the_original_before_the_manager_response(self):
+        self.run_scenario("questionContext")
 
     def test_UI_3_approval_gates(self):
         self.run_scenario("approveGates")
