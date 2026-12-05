@@ -609,29 +609,12 @@ def cmd_stop(a: argparse.Namespace) -> int:
 
 
 def cmd_tell(a: argparse.Namespace) -> int:
-    """Dispatch a critic instruction to a worker; human chat uses the board."""
-    from .runtime.contracts import CriticTell
-    text = a.message if a.message != "-" else sys.stdin.read()
-    if not text.strip():
-        print("empty message")
-        return 1
-    runs = _new_runs(a)
-    status = 0 if runs else 1
-    for run in runs:
-        st = read_json(run / "state.json", {}) or {}
-        names = ((st.get("runtime") or {}).get("snap") or {}).get("agents") or {}
-        if a.agent not in names:
-            print(f"{run}: no agent named {a.agent!r} (agents: {', '.join(names)})")
-            status = 1
-            continue
-        if names[a.agent].get("role") != "worker":
-            print(f"{run}: orch tell is for critic-to-worker messages; use dashboard Talk for direct chat.")
-            status = 1
-            continue
-        p = write_command(run, CriticTell(agent=a.agent, at=time.time(), id=_new_command_id(), text=text))
-        print(f"queued from the critic to {a.agent}: {p}")
-    return status
-
+    """No longer delivers: a critic never writes to a worker, and every task comes from the manager (docs/pairs.md).
+    Human chat uses the dashboard's Talk."""
+    for run in _new_runs(a):
+        print(f"{run}: orch tell no longer sends anything: tasks come from the manager (docs/pairs.md); "
+              "use dashboard Talk to write an agent.")
+    return 1
 
 def _terminal_new_run(a: argparse.Namespace, run: Path) -> int:
     from .runtime import adapters as rt_adapters
@@ -798,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agents", action="store_true", help="also stop the running agents and their jobs")
     p.set_defaults(func=cmd_stop)
 
-    p = sub.add_parser("tell", help="send a critic instruction to a worker")
+    p = sub.add_parser("tell", help="retired: tasks come from the manager; use dashboard Talk")
     p.add_argument("target")
     p.add_argument("agent", help="worker id, e.g. worker-1")
     p.add_argument("message", help="text, or - to read stdin")

@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from rt_e2e_helpers import C, CLAUDE, CRITIC, MANAGER, QUIET, W1, W2, RuntimeCase, tell
+from rt_e2e_helpers import CRITIC, C, CLAUDE, LEAD, MANAGER, QUIET, W1, W2, RuntimeCase, tell
 import test_rt_x1 as claude
 import test_rt_x2 as codex
 import test_rt_x3 as opencode
@@ -14,21 +14,22 @@ import test_rt_x3 as opencode
 
 class TestAdapters(RuntimeCase):
     def start_job(self, instruction):
-        self.cli(CRITIC).script(tell(W1, instruction) + QUIET, tell(W1, "Keep the job log.") + QUIET)
+        self.cli(LEAD).script(tell(W1, instruction) + QUIET, tell(W1, "Keep the job log.") + QUIET)
         self.start()
         self.assign()
         self.wait_for(lambda: any(j.state == C.JobState.RUNNING for j in self.state.jobs.values())
                       and self.state.turns.get(W1) and self.state.turns[W1].ending == C.Ending.INTERMEDIATE,
                       "the adapter's intermediate reply", limit=200, real_io=True, interval=0.1)
         self.advance(2)
+        self.chat(LEAD, "Have it keep the job log.")  # "job running" is not sent on (docs/pairs.md): the user asks
         self.wait_for(lambda: bool(self.messages(W1, body="Keep the job log.")),
-                      "critic guidance", limit=200, real_io=True, interval=0.1)
+                      "the lead's guidance", limit=200, real_io=True, interval=0.1)
 
     def assert_result(self, text):
-        self.wait_for(lambda: bool(self.messages(CRITIC, body=text, key=C.TextKey.WORKER_FINAL)),
+        self.wait_for(lambda: bool(self.messages(LEAD, body=text, key=C.TextKey.WORKER_FINAL)),
                       "the job's final reply", limit=150, real_io=True, interval=0.1)
         self.advance(2)
-        self.assert_received_once(CRITIC, body=text, key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body=text, key=C.TextKey.WORKER_FINAL)
         job, = self.state.jobs.values()
         self.assertTrue(job.woke)
         self.assertEqual(job.state, C.JobState.ENDED)
@@ -80,7 +81,7 @@ class TestAdapters(RuntimeCase):
         self.agents[W1].choices = [choice]
         if choice.backend == "claude":
             mock_choice = replace(CLAUDE, backend="qoder", model="qwen4-max", model_id="qwen4-max")
-            for name in (MANAGER, CRITIC, W2):
+            for name in (MANAGER, LEAD, W2):
                 self.add_agent(name, choice=mock_choice)
                 self.banks["claude"][name] = self.banks["qoder"][name]
         self.factories[choice.backend] = make
@@ -129,7 +130,7 @@ class TestAdapters(RuntimeCase):
             return adapter
 
         self.install_real_worker(choice, make)
-        self.cli(CRITIC).script(tell(W1, "Start OpenCode job.") + QUIET, tell(W1, "Keep the job log.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Start OpenCode job.") + QUIET, tell(W1, "Keep the job log.") + QUIET)
         self.start()
         self.assign()
         sid = "ses_1"
@@ -154,6 +155,8 @@ class TestAdapters(RuntimeCase):
             "metadata": {"shellID": "sh_a"}}}, {"type": "text", "text": "OpenCode job started."}])
         self.advance()
         self.assertEqual(self.state.turns[W1].ending, C.Ending.INTERMEDIATE)
+        self.advance(2)
+        self.chat(LEAD, "Have it keep the job log.")  # "job running" is not sent on (docs/pairs.md)
         self.advance(2)
         take("Keep the job log.")
         reply("Log kept.")

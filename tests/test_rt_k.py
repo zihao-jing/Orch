@@ -722,7 +722,7 @@ global.SC = {
     const rail = $('team').all().filter(e => e.className === 'rail-agent');
     assert.strictEqual(rail.length, n);
     assert.strictEqual(cards().length, 0);
-    await click(rail[2]);
+    await click(rail[1]);  // the manager, then each worker with its own critic after it (docs/pairs.md)
     assert.ok($('workspace').className.includes('team-folded'));
     assert.ok($('dlg').open && $('dlg-h').textContent.includes('Worker 1'));
   },

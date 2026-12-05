@@ -50,13 +50,13 @@ monitors:
     agents:
       - name: manager
         role: manager
-        description: Owns the milestones and the rubric; reports to me.
+        description: Owns the milestones, the tasks and their rubrics; runs each worker-critic pair; reports to me.
         model: opus
         backup: codex-sol
 
       - name: critic
         role: critic
-        description: Turns milestones into instructions and reviews every change.
+        description: Checks its worker's results against the task's rubric (each further worker gets a critic like it).
         model: codex-sol
         backup: sonnet
 

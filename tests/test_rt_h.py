@@ -11,9 +11,9 @@ from orch.runtime.contracts import TEXT_VALUES, GoldenBoard
 from orch.runtime.reminders import PROMPTS
 
 # what an agent must never read; "orch" alone, as `.orch/` is a folder of the project
-NEVER = {
-    "critic": r"\bmanager|\bmilestone|\brubric|\bscore\b|(?<!\.)\borch\b|\bupper|\bverifier",
-    "worker-1": r"\bmanager|\bmilestone|\brubric|\bscore\b|(?<!\.)\borch\b|\bcritic|\bgolden|\bchecklist|\bworker-?2|"
+NEVER = {  # docs/pairs.md: both see their task's rubric, neither the golden board, the milestones or the others
+    "critic": r"\bmanager|\bmilestone|\bscore\b|(?<!\.)\borch\b|\bupper|\bverifier|\bgolden|\bworker-?2|other workers?",
+    "worker-1": r"\bmanager|\bmilestone|\bscore\b|(?<!\.)\borch\b|\bcritic|\bgolden|\bchecklist|\bworker-?2|"
                 r"other workers?|\bverifier",
 }
 REMOVED = r"verdict|wait-job|<to\b|<workers|urgent|additive|blocking=|preference\.md|review file|step board|<plan>|" \
@@ -30,15 +30,12 @@ VALUES = {
     "health": "quiet", "request": "", "open_report": False, "idle_since": T0 - 720, "workers": ["worker-1", "worker-2"],
     "chars": 9000, "limit": 8000, "words": ["boss"], "gates": ["question (A or B?)"], "rules": ["Be brief."],
     "milestones": ["1. Data"], "score": 4.5, "pass_score": 4.8, "rounds": 5000, "choices": ["opus", "gpt"], "choice": "opus",
-    "new_session": True, "files": ["a.yaml"], "milestone_change": False, "approved_plan": False,
+    "new_session": True, "files": ["a.yaml"], "milestone_change": False, "approved_plan": False, "full": "",
+    "critic": "critic", "pair": {},
 }
 TO_WORKER = ("job_wakeup", "job_lost", "retry_continue", "restart_continue", "message_again", "session_return",
              "session_fresh", "handover_write", "handover_instruction")
-TO_CRITIC = ("worker_final", "worker_intermediate", "worker_to_critic", "worker_failed", "direct_message_notice",
-             "label_returned", "unknown_worker", "handover_request_critic", "checklist_unreadable", "nobody_watches",
-             "job_no_progress", "jobs_stopped", "monitor_report", "discussion_apply", "rem_worker_line", "rem_workers",
-             "rem_labels", "rem_unwatched", "rem_golden_use", "rem_golden_path", "rem_discussion", "rem_discussion_over",
-             "rem_checklist") + TO_WORKER
+TO_CRITIC = ("label_returned", "rem_discussion", "rem_discussion_over") + TO_WORKER  # what a critic can be sent
 BOARD = GoldenBoard("/run/golden.md", "d1", chars=100)
 
 
@@ -64,9 +61,13 @@ class Fixed:
         return list(xs)[:n]
 
 
-def keys(snap, msg, on=False):
+def keys(snap, msg, on=False, pairs=False):
+    """The reminder keys; the manager's lines for each pair (every turn) only with pairs=True."""
     refs, given = reminders.lines(snap, msg, Fixed(on))
-    return [str(r.key) for r in refs], given
+    got = [str(r.key) for r in refs]
+    if snap.agents[msg.recipient].role == Role.MANAGER and not pairs:
+        got = [k for k in got if k != "rem_worker_line"]
+    return got, given
 
 
 def give(snap, agent_id, **given):
@@ -77,7 +78,7 @@ def give(snap, agent_id, **given):
 def seen_all(snap):
     pool = ",".join(w.id for w in snap.workers)
     give(snap, "critic", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
-    return give(snap, "manager", golden=snap.golden.digest, checklist=snap.checklist.path)
+    return give(snap, "manager", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
 
 
 class TestTexts(unittest.TestCase):
@@ -93,7 +94,7 @@ class TestTexts(unittest.TestCase):
     def test_PRM_1_each_text_uses_the_values_that_carry_content(self):
         free = {"agent", "attempts", "state_file", "turns_dir", "latest", "since", "available", "milestone",
                 "decide_again", "unsent", "request", "open_report", "idle_since", "new_session", "jobs", "workers",
-                "last_title", "score", "approved_plan"}
+                "last_title", "score", "approved_plan", "pair"}  # pair: in test_PRM_4_manager_every_turn_a_line_per_pair
         for key in TextKey:
             if key in (TextKey.COMMAND_REFUSED, TextKey.HANDOVER_WRITE):
                 continue
@@ -114,19 +115,14 @@ class TestTexts(unittest.TestCase):
         for k in TO_CRITIC:
             t = texts._Text(snapshot(workers=2), C.TextRef(TextKey(k), values(TextKey(k))), "critic", "Body.")
             self.assertNotRegex(texts._compose(t).lower(), NEVER["critic"], k)
-
     def test_WRK_7_worker_texts_name_no_one(self):
         for k in TO_WORKER:
             t = texts._Text(snapshot(workers=2), C.TextRef(TextKey(k), values(TextKey(k))), "worker-1", "Body.")
             self.assertNotRegex(texts._compose(t).lower(), NEVER["worker-1"], k)
 
-    def test_LAB_5_broken_message_to_the_critic_does_not_name_its_sender(self):
-        ref = C.TextRef(TextKey.LABEL_BROKEN_PASSED, {"sender": "manager", "label": "<message>", "problem": "unclosed"})
-        out = texts._compose(texts._Text(snapshot(), ref, "critic", "Do it."))
-        self.assertNotIn("manager", out)
-        self.assertIn("From the critic", texts._compose(texts._Text(snapshot(), C.TextRef(
-            ref.key, {**ref.values, "sender": "critic"}), "manager", "Do it.")))
-
+    def test_LAB_5_a_broken_label_passed_on_names_its_sender_to_the_manager(self):
+        ref = C.TextRef(TextKey.LABEL_BROKEN_PASSED, {"sender": "critic", "label": "<done/>", "problem": "removed"})
+        self.assertIn("From critic", texts._compose(texts._Text(snapshot(), ref, "manager", "Do it.")))
     def test_a_body_is_passed_on_untouched_also_with_braces(self):
         m = message("x1", "critic", "worker-1", "Set {worker} and {{x}}.", key=TextKey.WORKER_FINAL,
                     values={"worker": "worker-1"})
@@ -135,17 +131,22 @@ class TestTexts(unittest.TestCase):
         self.assertTrue(texts.render(snapshot(), m).text.startswith("Do {this}."))
 
     def test_JOB_3_intermediate_reply_is_marked(self):
-        m = message("x1", "critic", "worker-1", "Started.", key=TextKey.WORKER_INTERMEDIATE,
-                    values={"worker": "worker-1", "jobs": ["train.py"]})
+        m = message("x1", "manager", "worker-1", "Started.", key=TextKey.WORKER_INTERMEDIATE,
+                    values={"worker": "worker-1", "jobs": ["train.py"], "full": ""})
         out = texts.render(snapshot(), m).text
         self.assertTrue(out.startswith("Job still running: worker-1's job is still running (`train.py`), so this is not "
                                         "ready for review."), out)
-        instruction = "Reply to worker-1 only if it needs an answer or a change of direction."
-        lines = out.splitlines()
-        tags = next(i for i, line in enumerate(lines) if "<silent/>" in line)
-        self.assertEqual(lines[tags + 1], instruction)
-        self.assertEqual(out.count(instruction), 1)
+        self.assertEqual(out.count("Reply to worker-1 only if it needs an answer or a change of direction."), 1)
 
+    def test_pairs_a_cut_report_names_the_whole_reply(self):
+        m = message("x1", "manager", "worker-1", "Start of it.", key=TextKey.WORKER_FINAL,
+                    values={"worker": "worker-1", "full": "/run/rounds/r001/t02-worker-1.output.md"})
+        out = texts.render(snapshot(), m).text
+        self.assertTrue(out.startswith("From worker-1 (cut; the whole reply is in "
+                                       "`/run/rounds/r001/t02-worker-1.output.md`):\n\nStart of it."), out)
+        m = message("x2", "manager", "critic", "Verdict: PASS", key=TextKey.CRITIC_REPORT,
+                    values={"critic": "critic", "full": ""})
+        self.assertTrue(texts.render(snapshot(), m).text.startswith("Review from critic:\n\nVerdict: PASS"))
     def test_REC_10_monitor_report_gives_the_status_once(self):
         out = texts._compose(texts._Text(snapshot(), C.TextRef(TextKey.MONITOR_REPORT, {
             "worker": "worker-1", "health": "off_track", "minutes": 9}), "critic", "off-track\nIt edits the docs."))
@@ -156,31 +157,14 @@ class TestTexts(unittest.TestCase):
         out = texts.words(C.TextRef(TextKey.REVIEW_SCORE_LOW, {"milestone": "m1", "score": 3.5, "pass_score": 4.0}),
                           snapshot())
         self.assertEqual(out, "Your score of 3.5 out of 5 is below the pass score of 4.0, so the milestone is not "
-                              "accepted. Write the critic what to fix.")
+                              "accepted. Write the workers what to fix.")
 
     def test_SIL_3_silence_check(self):
         out = texts.words(C.TextRef(TextKey.SILENCE_CHECK, {}), snapshot())
-        for part in ("Find out why", "the state of the agents and their jobs", "write the critic", "Ask me only"):
+        for part in ("Find out why", "the state of the agents and their jobs", "write the workers", "Ask me only"):
             self.assertIn(part, out)
         self.assertNotIn("pause", out)  # Orch pauses the work itself after the last check
 
-    def test_PRM_9_review_texts_full_once_per_session_then_short(self):
-        snap = snapshot()
-        m = message("x1", "critic", "worker-1", "", key=TextKey.WORKER_FINAL, values=values(TextKey.WORKER_FINAL))
-        first = texts.render(snap, m)
-        self.assertEqual(first.given["review"], "1")
-        give(snap, "critic", review="1")
-        again = texts.render(snap, m)
-        self.assertNotIn("review", again.given)  # only the full text counts as shown
-        self.assertLess(len(again.text), len(first.text))
-        self.assertIn("ready for review", again.text)
-
-    def test_MS_4_the_review_text_names_the_rubric_file_and_the_jobs(self):
-        out = texts.words(C.TextRef(TextKey.CHECKLIST_COMPLETE, {**values(TextKey.CHECKLIST_COMPLETE),
-                                                                 "jobs": ["worker-1: train.py"]}), snapshot())
-        self.assertIn("says the milestone is done. Review it now against the milestone and your rubric "
-                      "(`/run/rubric-1.md`)", out)
-        self.assertTrue(out.endswith("Done when: The data is clean.\n\nStill running: `worker-1: train.py`."), out)
 
     def test_REC_10_the_monitor_sees_the_live_file_and_no_checklist(self):
         snap = snapshot(agent("monitor"))
@@ -207,54 +191,51 @@ class TestPrompts(unittest.TestCase):
     def test_PRM_1_shorter_than_before_and_without_removed_controls(self):
         p = self.prompts()
         self.assertLess(len(p["critic"]), 12500 * 0.6)
-        self.assertLess(len(p["manager"]), 10500 * 0.65)
+        self.assertLess(len(p["manager"]), 10500 * 0.8)
         for who, text in p.items():
             self.assertNotRegex(text, r"\{[a-z_]+\}", who)
-            self.assertNotRegex(text, REMOVED, who)
+            self.assertNotRegex(text, REMOVED.replace("verdict|", ""), who)
             self.assertNotRegex(text, r"NIW|authors|rebuttal|ICLR", who)
             lines = [x.strip() for x in text.splitlines() if len(x.strip()) > 30]
             self.assertEqual(len(lines), len(set(lines)), who)
-
     def test_LAB_1_2_3_labels_per_role(self):
         p = self.prompts()
         names = lambda t: set(re.findall(r"<([a-z-]+)(?=[ >/])", t))  # noqa: E731
-        self.assertEqual(names(p["critic"]), {"message", "silent", "done"})
-        self.assertEqual(names(p["manager"]), {"message", "question", "pause", "rubric", "score", "decision", "summary"})
+        self.assertEqual(names(p["critic"]), set())
+        self.assertEqual(names(p["manager"]), {"message", "question", "pause", "decision", "summary"})
         self.assertEqual(names(p["worker-1"]), set())
-        self.assertNotRegex(p["critic"], r'to="(?!worker-1)')
-        self.assertNotRegex(p["manager"], r'to="worker')  # allowed, never prompted
-
     def test_labels_are_not_shown_inside_code_where_they_would_not_be_read(self):
         for text in self.prompts().values():
             self.assertNotRegex(text, r"`<(?:message|silent|question)")
-        self.assertNotIn("`<", texts.words(C.TextRef(TextKey.REM_LABELS, {"workers": ["worker-1"]}), snapshot()))
 
     def test_PRM_5_WRK_7_who_knows_whom(self):
         p = self.prompts()
         self.assertNotRegex(p["critic"].lower(), NEVER["critic"])
         self.assertNotRegex(p["worker-1"].lower(), NEVER["worker-1"])
         self.assertIn("/run/golden.md", p["manager"])
-        self.assertNotIn("/run/golden.md", p["critic"])  # the critic is never pointed to the board
+        self.assertNotIn("/run/golden.md", p["critic"])  # the board is the manager's alone
         self.assertIn("golden board", p["manager"].lower())
-
+        self.assertIn("rubric", p["worker-1"])
+        self.assertIn("rubric", p["critic"])
     def test_WRK_9_10_11_rules_are_in_the_prompts(self):
         p = self.prompts()
-        self.assertIn("one task at a time", p["critic"])  # WRK-8
-        self.assertNotIn("depend on each other", p["critic"])  # the manager decides how many workers to use
+        self.assertIn("one at a time per worker", p["manager"])
+        self.assertIn("Never pass on the worker's", p["manager"])  # the critic judges the files
+        self.assertIn("never write to each other", p["manager"])
+        self.assertIn("Don't ask me to change or soften a rubric", p["manager"])
+        self.assertIn("at most five lines", p["worker-1"])
+        self.assertIn("Never change the project's files", p["critic"])
+        self.assertIn("Verdict: PASS", p["critic"])
         self.assertRegex(p["worker-1"], r"ask me in plain text and end your turn. Don't guess")
         self.assertIn("Never use nohup", p["worker-1"])
         self.assertIn("How to write", p["worker-1"])
-        self.assertLess(len(p["worker-1"]), 1500)  # a worker gets very little system prompt
-
+        self.assertLess(len(p["worker-1"]), 2500)  # a worker gets little system prompt
     def test_MS_7_PRM_8(self):
         p = self.prompts()
-        self.assertIn("Don't check in on your own", p["manager"])
-        self.assertNotIn("checklist", p["manager"])  # the manager judges by its own rubric
+        self.assertIn("task board", p["manager"])
         self.assertIn("in night mode it starts at once", p["manager"])
-        self.assertRegex(p["critic"], r"untick it when it no longer does, and make every problem or change I\s+ask for")
-        self.assertIn("<done/>", p["critic"])
+        self.assertIn("ask me to confirm its rubric", p["manager"])
         self.assertIn("at most 3 lines", p["monitor"])
-
     def test_JOB_1_one_line_for_the_backend_of_the_worker(self):
         marks = {"claude": "run_in_background: true`.", "qoder": "up to 7200000", "qwen": "is_background: true",
                  "agy": "WaitMsBeforeAsync: 0", "codex": "yield_time_ms", "opencode": "`background: true`"}
@@ -287,11 +268,13 @@ class TestPrompts(unittest.TestCase):
             self.assertIn("One claim per sentence.", texts.system_prompt(snap, "manager"))
         self.assertNotIn("This project's writing rules", texts.system_prompt(snapshot(), "manager"))
 
-    def test_the_manager_uses_display_names(self):
-        p = texts.system_prompt(snapshot(agent("critic", display="Mira")), "manager")
-        self.assertIn("guide Mira", p)
-        self.assertIn('<message to="critic">', p)
-
+    def test_the_manager_addresses_workers_and_critics_by_id(self):
+        snap = snapshot(agent("critic", display="Mira"), workers=1)
+        out = texts.render(snap, message("x1", "manager", body="Hi.")).text
+        self.assertIn("worker-1: ", out)
+        self.assertIn("| critic: idle", out)
+        p = texts.system_prompt(snap, "manager")
+        self.assertIn('<message to="worker-1">', p)
     def test_PRM_7_research_rules_are_an_asset_and_in_no_prompt(self):
         rules = (ROOT / "assets" / "research-rules.md").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r"(?m)^- ", rules)), 10)
@@ -323,20 +306,19 @@ class TestReview(unittest.TestCase):
         self.assertNotIn("Old", out)
         self.assertIn("add its new <rubric>", out)
 
-    def test_WRK_failed_and_stopped_workers_keep_a_line_but_get_no_label(self):
+    def test_WRK_failed_and_stopped_workers_keep_a_line(self):
         snap = seen_all(snapshot(agent("worker-1", status="failed"), agent("worker-2"), workers=2))
         snap.agents["worker-2"].stopped_by_user = True
-        refs, _ = reminders.lines(snap, message("x1", "critic"), Fixed(False))
-        out = texts.reminder(snap, "critic", refs)
+        refs, _ = reminders.lines(snap, message("x1", "manager"), Fixed(False))
+        out = texts.reminder(snap, "manager", refs)
         self.assertIn("worker-1: failed", out)
-        self.assertNotIn('to="worker-1"', out)
-        self.assertNotIn('to="worker-2"', out)
-
+        self.assertIn("worker-2: stopped", out)
     def test_PRM_9_the_manager_is_told_the_checklist_once(self):
         snap = snapshot()
         snap.checklist.path = "/run/checklist-2.md"
         refs, given = reminders.lines(snap, message("x1", "manager"), Fixed(False))
-        self.assertIn("The critic's checklist is `/run/checklist-2.md`.", texts.reminder(snap, "manager", refs))
+        self.assertIn("Your task board, with each task's rubric, is `/run/checklist-2.md`.",
+                      texts.reminder(snap, "manager", refs))
         give(snap, "manager", **given)
         self.assertNotIn("rem_checklist", keys(snap, message("x2", "manager"))[0])
 
@@ -347,46 +329,46 @@ class TestReview(unittest.TestCase):
 
 
 class TestReminders(unittest.TestCase):
-    def test_PRM_4_critic_every_turn_exactly_worker_lines_and_labels(self):
+    def test_PRM_4_manager_every_turn_a_line_per_pair(self):
         snap = seen_all(snapshot(
             agent("worker-1", idle_since=T0 - 720, open_report="x9", assignment=C.Assignment("m", "Check the labels.")),
             agent("worker-2", status="waiting_job"), job("worker-2/j1"), BOARD, workers=2))
-        refs, given = reminders.lines(snap, message("x1", "critic", "worker-2"), Fixed(False))
+        refs, given = reminders.lines(snap, message("x1", "manager", "worker-2"), Fixed(False))
         self.assertEqual(given, {})
-        self.assertEqual(texts.reminder(snap, "critic", refs), "\n".join([
+        self.assertEqual(texts.reminder(snap, "manager", refs), "\n".join([
             "<system-reminder>",
-            "worker-1: idle for 12 min; assigned: Check the labels; you have not written to it since its last report",
+            "worker-1: idle for 12 min; assigned: Check the labels; you have not written to it since its last report"
+            " | critic: idle",
             "worker-2: waiting for a job (`train.py`); nothing assigned yet",
-            'To a worker: <message to="worker-1">…</message> or <message to="worker-2">…</message>. Use <silent/> while this round’s work is unfinished unless you need me to make a decision or change an instruction. '
-            "Plain text reaches me; add <done/> when the work I asked for is finished and checked.",
             "</system-reminder>"]))
 
-    def test_PRM_4_the_critic_gets_its_lines_with_every_message(self):
-        for key in (None, TextKey.WORKER_FINAL, TextKey.DISCUSSION_APPLY, TextKey.HANDOVER_INSTRUCTION):
+    def test_pairs_a_critic_gets_no_team_lines(self):
+        snap = snapshot(BOARD, workers=2)
+        for key in (None, TextKey.HANDOVER_INSTRUCTION):
             m = message("x1", "critic", key=key, values=values(key) if key else {})
-            got, _ = keys(snapshot(), m)
+            got, _ = keys(snap, m, True)
+            self.assertEqual([k for k in got if k != "rem_writing"], [])
+    def test_PRM_4_the_manager_gets_its_pair_lines_with_every_message(self):
+        for key in (None, TextKey.WORKER_FINAL, TextKey.DISCUSSION_APPLY, TextKey.GATE_ANSWERS):
+            m = message("x1", "manager", key=key, values=values(key) if key else {})
+            got, _ = keys(snapshot(), m, pairs=True)
             self.assertIn("rem_worker_line", got)
-            self.assertIn("rem_labels", got)
-
     def test_the_report_in_this_message_is_not_called_unanswered(self):
         snap = snapshot(agent("worker-1", open_report="x1"))
-        self.assertNotIn("since its last report", texts.render(snap, message("x1", "critic", "worker-1")).text)
+        self.assertNotIn("since its last report", texts.render(snap, message("x1", "manager", "worker-1")).text)
 
     def test_WRK_6_WRK_9_pool_is_told_when_new_or_changed(self):
         snap = snapshot(workers=2)
-        got, given = keys(snap, message("x1", "critic"))
+        got, given = keys(snap, message("x1", "manager"), pairs=True)
         self.assertEqual(got[got.index("rem_workers") + 1:][:2], ["rem_worker_line"] * 2)
-        give(snap, "critic", **given)
-        self.assertNotIn("rem_workers", keys(snap, message("x2", "critic"))[0])
+        give(snap, "manager", **given)
+        self.assertNotIn("rem_workers", keys(snap, message("x2", "manager"))[0])
         snap.agents["worker-2"].lifecycle = C.Lifecycle.CLOSED
-        got, _ = keys(snap, message("x3", "critic"))
+        got, _ = keys(snap, message("x3", "manager"), pairs=True)
         self.assertEqual((got.count("rem_worker_line"), got.count("rem_workers")), (1, 1))
-
     def test_no_worker(self):
-        out = texts.render(snapshot(workers=0), message("x1", "critic")).text
+        out = texts.render(snapshot(workers=0), message("x1", "manager")).text
         self.assertIn("No workers.", out)
-        self.assertNotIn("<message", out)
-
     def test_PRM_4_PRM_5_golden_board_path_when_new_changed_or_compacted(self):
         snap = snapshot(BOARD)
         got, given = keys(snap, message("x1", "manager"))
@@ -416,13 +398,14 @@ class TestReminders(unittest.TestCase):
         snap = seen_all(snapshot(gate("g1", text="Which split?"), BOARD))
         self.assertEqual(keys(snap, message("x1", "manager"))[0], [])
         got, _ = keys(snap, message("x1", "manager"), True)
-        self.assertEqual(got, ["rem_manager_pause", "rem_message_critic", "rem_open_gates", "rem_golden_use", "rem_golden_keep", "rem_writing"])
+        self.assertEqual(got, ["rem_dependent_work", "rem_critic_boundary", "rem_manager_pause", "rem_message_critic",
+                               "rem_open_gates", "rem_golden_use", "rem_golden_keep", "rem_writing"])
         refs, _ = reminders.lines(snap, message("x1", "manager"), Fixed(True))
         self.assertIn("Still waiting for me: “Which split?”. Don't ask again", texts.reminder(snap, "manager", refs))
 
     def test_decision_reminder_for_initial_and_followup_reviews_only(self):
         snap = seen_all(snapshot())
-        for key in (TextKey.CHECKLIST_COMPLETE, TextKey.REVIEW_RUBRIC_MISSING, TextKey.REVIEW_SCORE_LOW,
+        for key in (TextKey.REVIEW_RUBRIC_MISSING, TextKey.REVIEW_SCORE_LOW,
                     TextKey.GATE_ANSWERS):
             m = message("review", "manager", key=key, values={"decide_again": "Build"})
             self.assertIn("rem_review_decision", keys(snap, m)[0])
@@ -512,12 +495,12 @@ class TestReminders(unittest.TestCase):
         brief = [r for w in (Role.MANAGER, Role.CRITIC, Role.WORKER) for r in reminders.writing_rules(w) if "brief" in r]
         self.assertEqual(len(set(brief)), 1)
 
-    def test_critic_is_told_where_its_checklist_is_once(self):
+    def test_the_manager_is_told_where_its_board_is_once(self):
         snap = seen_all(snapshot(C.Checklist("/run/c1.md")))
-        self.assertNotIn("rem_checklist", keys(snap, message("x1", "critic"))[0])
+        self.assertNotIn("rem_checklist", keys(snap, message("x1", "manager"))[0])
         snap.checklist = C.Checklist("/run/c2.md")
-        self.assertIn("rem_checklist", keys(snap, message("x1", "critic"))[0])
-
+        self.assertIn("rem_checklist", keys(snap, message("x1", "manager"))[0])
+        self.assertNotIn("rem_checklist", keys(snap, message("x1", "critic"))[0])
     def test_SES_5_a_handover_is_asked_for_without_a_reminder(self):
         m = message("x1", "worker-1", key=TextKey.HANDOVER_WRITE, values={"agent": "worker-1"}, body="")
         self.assertNotIn("reminder", texts.render(snapshot(), m).text)

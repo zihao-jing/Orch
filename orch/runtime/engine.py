@@ -500,7 +500,12 @@ class Engine:
             add = getattr(config, "add_worker", None)
             if add is None:
                 raise ValueError("orch.config.add_worker is unavailable")
-            add(Path(self.store.snapshot().run.workspace), a.like, a.agent.id)
+            try:
+                add(Path(self.store.snapshot().run.workspace), a.like, a.agent.id)
+            except config.ConfigError as exc:  # a critic of a pair keeps its choices in the state (docs/pairs.md)
+                if a.agent.role != C.Role.CRITIC:
+                    raise ValueError(str(exc)) from exc
+                LOG.info("No agent.yaml for %s: %s", a.agent.id, exc)
         elif isinstance(a, C.StopJob):
             job = self.store.snapshot().jobs.get(a.job_id)
             if job and job.agent in self.adapters and not self.adapters[job.agent].stop_job(job.id):

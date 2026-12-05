@@ -591,13 +591,13 @@ class TestJobs(Base):
 class TestWorkers(Base):
     def test_WRK_1_registry(self):
         self.make()
-        self.send("m1", "worker-1", "critic", "\n  Fix the parser.\nThen the tests.", trigger=Trigger.CRITIC)
+        self.send("m1", "worker-1", "manager", "\n  Fix the parser.\nThen the tests.", trigger=Trigger.MANAGER)
         self.assertEqual(self.a().assignment, Assignment("m1", "Fix the parser.", T0))
-        self.act(Send(Message("r1", "worker-1", "critic", "Fixed.", TextRef(TextKey.WORKER_FINAL, {"worker": "worker-1"}))))
+        self.act(Send(Message("r1", "worker-1", "manager", "Fixed.", TextRef(TextKey.WORKER_FINAL, {"worker": "worker-1"}))))
         self.assertEqual((self.a().open_report, self.a().open_report_at), ("r1", T0))
-        self.act(Send(Message("d1", "critic", "worker-1", "Never sent.")), Drop("d1", DropReason.REJECTED))
+        self.act(Send(Message("d1", "manager", "worker-1", "Never sent.")), Drop("d1", DropReason.REJECTED))
         self.assertEqual((self.a().open_report, self.a().assignment.message_id), ("r1", "m1"))
-        self.send("m2", "worker-1", "critic", "Now the docs.")
+        self.send("m2", "worker-1", "manager", "Now the docs.")
         self.assertEqual((self.a().open_report, self.a().assignment.line), ("", "Now the docs."))
         self.act(Reject(Message("x1", ORCH, "critic", "Unknown."), rejected=Message("x2", "critic", "worker-9", "Hi")))
         self.assertEqual((self.m("x2").status, self.m("x2").drop), (WORK.FAILED, DropReason.REJECTED))
@@ -657,12 +657,12 @@ class TestGatesAndWork(Base):
         self.assertEqual((self.s.gates[g.id].text, self.s.gates[g.id].withdrawn, self.s.paused), ("again", False, True))
 
     def test_MS_15_milestones_live_only_in_state_json(self):
-        self.make(milestone("m1", held_decision=Decision.REVISE, notified="d1"))
-        new = (milestone("m1", title="New", held_decision=None, notified="old"), milestone("m2", "pending"))
-        self.act(NotifyReviewReady(Message("n1", ORCH, "manager"), milestone_id="m1", digest="d2"), SetMilestones(new))
+        self.make(milestone("m1", held_decision=Decision.REVISE))
+        new = (milestone("m1", title="New", held_decision=None), milestone("m2", "pending"))
+        self.act(SetMilestones(new))
         ms = self.s.milestones
-        self.assertEqual([(m.id, m.title, m.held_decision, m.notified) for m in ms],
-                         [("m1", "New", Decision.REVISE, "d2"), ("m2", "Milestone m2", None, "")])
+        self.assertEqual([(m.id, m.title, m.held_decision) for m in ms],
+                         [("m1", "New", Decision.REVISE), ("m2", "Milestone m2", None)])
         self.act(SetMilestones((milestone("m3"),)), HoldDecision("m1", None))
         self.assertEqual([m.id for m in self.s.milestones], ["m3", "m1", "m2"])  # ids never disappear
         self.assertIsNone(self.s.milestones[1].held_decision)

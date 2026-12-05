@@ -95,7 +95,7 @@ Nothing here is implemented yet.
 | Worker | Critic | the whole reply |
 | Monitor | Critic | only an unhealthy check |
 | Orch | Worker | wakeup fallback, recovery notices |
-| Orch | Manager | silence check, checklist complete |
+| Orch | Manager | silence check, review asks (rubric missing, score low) |
 
 - **LAB-1 Critic labels.** Only `<message to="…">` and `<silent/>`. Removed: `<question>`, `<pause>`, `<wait-job>`,
   `<verdict>`, `<workers>`, `<to …>`. The critic is never given a manager address.
@@ -149,22 +149,26 @@ Nothing here is implemented yet.
   reported to the critic.
 - **JOB-7** A job that ended without a result (crash, reboot, stop) is `lost`: wake the worker to check, unless the user
   pressed stop.
-- **JOB-8** A server that never ends does not block items that do not depend on it, nor the milestone review (shown to
-  the manager).
+- **JOB-8** A server that never ends does not block items that do not depend on it, nor the manager's decision on the
+  milestone.
 
 ## 2.5 Steps, checklist and milestones (MS)
 
-- **MS-1** The critic keeps steps and items in one Markdown file per milestone. A step passes by itself when its items
-  are complete. No verdict, no approval per step.
-- **MS-2** A missing or unreadable checklist is not complete; the critic is asked to fix it.
+- **MS-1** The manager keeps one task board per milestone (`checklist-<N>.md`): a section per task, named for its
+  worker, holding the task's rubric as checkable items. A task passes by itself when its items are ticked. No verdict,
+  no approval per task (docs/pairs.md).
+- **MS-2** A missing, unreadable or empty task board is not complete; the progress panel says why. Nobody is asked to
+  fix it.
 - **MS-3** Steps appear only in a progress panel. Messages and assignments have no step; links are optional.
-- **MS-4 Review trigger.** When the checklist becomes complete, no worker is writing and no message waits, Orch tells the
-  manager once; a silent last reply does not hide this. The manager chooses: review, or first answer the critic. Orch
-  tells it again only after the checklist changed and is complete again. Running jobs do not block it and are shown.
-- **MS-5** An ordinary critic message never starts a review. The no-progress review is removed.
+- **MS-4 Decision.** The manager decides the current milestone itself, with `<decision>` in any of its replies, once
+  the critics' reviews show every task passing. Orch starts no review: nothing a worker or critic writes and no state of
+  the task board asks for one. A turn that began before the milestone started never decides it.
+- **MS-5** A critic's review goes to the manager as an ordinary message (`CRITIC_REPORT`). The critic's `<done/>` and
+  the no-progress review are removed.
 - **MS-6** Rubric and scores stay as today. ACCEPT opens the milestone approval gate as today.
-- **MS-7 REVISE.** The manager's message tells the critic what to fix and to update its checklist, without naming
-  milestones or the review. The critic unticks or adds items for any requested change.
+- **MS-7 REVISE.** The manager keeps the rubric and tells the workers what to fix, without naming milestones or the
+  review; it unticks or adds items in its task board for any requested change. After two or three failed rounds of a
+  task it changes the approach, not the bar.
 - **MS-8** `<decision>PAUSE</decision>` works like `<pause>`. The review runs again after it.
 - **MS-9 Question in a review.** Hold ACCEPT or REVISE until all answer gates are closed; then the manager decides again.
 - **MS-10 Changing milestones.** Only the user starts it, with a *Change milestones* button that adds the current list
@@ -173,7 +177,7 @@ Nothing here is implemented yet.
 - **MS-11 Approval.** One gate shows old and new lists side by side. Applying a discussion that changes milestones
   opens the same gate. Nothing changes before approval.
 - **MS-12 Limits.** Ids are fixed and never reused. Finished milestones stay (they can be reopened). The current one is
-  rewritten in place with its rubric under the same id: the critic's checklist is untouched and no message is forced.
+  rewritten in place with its rubric under the same id: the task board is untouched and no message is forced.
   Later ones may change; removed ones are marked dropped and kept.
 - **MS-13** An open review or approval of a changed milestone is withdrawn and its rubric written again.
 - **MS-14** After the last milestone the run stays open as finished: sessions kept, no silence check. Added milestones
@@ -328,7 +332,8 @@ Nothing here is implemented yet.
 - **PRM-6** Per-agent preference files and every mention of them are removed.
 - **PRM-7** The ten research rules move to `assets/research-rules.md` and are added to no project automatically.
 - **PRM-8** The monitor answers in at most 3 lines. The manager is told not to send messages that only acknowledge.
-- **PRM-9** Review texts: full once per session, then one short line; the manager's review keeps checklist and rubric.
+- **PRM-9** Review texts (`REVIEW_RUBRIC_MISSING`, `REVIEW_SCORE_LOW`, answers that decide again) carry the decision
+  reminder; the manager's decision keeps task board and rubric.
 
 ## 2.14 Audit (AUD), after everything else
 
@@ -411,7 +416,7 @@ Settings the adapters must make (details in `docs/probes/`):
 | `workers.py` | add, close, reopen, delete; questions about running jobs | yes |
 | `models.py` | settings, catalog, effort, saving a choice, smoke test | partly |
 | `recovery.py` | retry, backups, switch steps, handover, sessions | yes |
-| `milestones.py` | list, ids, changes, checklist reading, review trigger | yes |
+| `milestones.py` | list, ids, changes, task board reading, decisions | yes |
 | `golden.py` | board reading, change and leak checks | yes |
 | `reminders.py`, `texts.py`, `prompts/` | reminder choice, message texts, prompts | yes |
 | `discussion.py`, `terminal.py` | drafts and applying; the command and session take-over | partly |

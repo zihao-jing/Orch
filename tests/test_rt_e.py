@@ -19,6 +19,38 @@ def run_tick(snap, prior=()):
     return decide(S, snap, tick(snap), prior)
 
 
+class TestPairs(unittest.TestCase):
+    """docs/pairs.md: every worker has its own critic."""
+
+    def test_config_critics_pair_in_order_and_named_ones_win(self):
+        snap = snapshot(workers=2)
+        self.assertEqual(snap.critic_of("worker-1").id, "critic")
+        self.assertIsNone(snap.critic_of("worker-2"))
+        snap.agents["critic-worker-2"] = agent("critic-worker-2", role=Role.CRITIC)
+        self.assertEqual(snap.critic_of("worker-2").id, "critic-worker-2")
+        self.assertEqual(snap.critic_of("worker-1").id, "critic")
+        self.assertEqual(snap.worker_of("critic-worker-2").id, "worker-2")
+        self.assertEqual(snap.worker_of("critic").id, "worker-1")
+
+    def test_a_worker_without_a_critic_gets_one_like_the_first(self):
+        snap = snapshot(workers=2)
+        acts = decide(W, snap, tick(snap))
+        add = assert_has(self, acts, AddWorker, agent__id="critic-worker-2")
+        self.assertEqual((add.agent.role, add.agent.choices), (Role.CRITIC, snap.agents["critic"].choices))
+        snap.agents["critic-worker-2"] = add.agent
+        assert_none(self, decide(W, snap, tick(snap)), AddWorker)
+        assert_none(self, decide(W, snapshot(workers=1), tick(snapshot(workers=1))), AddWorker)
+
+    def test_closing_and_reopening_a_worker_takes_its_critic_along(self):
+        snap = snapshot(message("m1", "critic", sender="manager", status="waiting"), workers=1)
+        acts = decide(W, snap, event(WorkerClose, snap, "worker-1"))
+        assert_has(self, acts, SetLifecycle, agent="critic", lifecycle=Lifecycle.CLOSED)
+        assert_has(self, acts, Drop, message_id="m1", reason=DropReason.WORKER_CLOSED)
+        snap.agents["worker-1"].lifecycle = snap.agents["critic"].lifecycle = Lifecycle.CLOSED
+        acts = decide(W, snap, event(WorkerReopen, snap, "worker-1"))
+        assert_has(self, acts, SetLifecycle, agent="critic", lifecycle=Lifecycle.OPEN)
+
+
 class TestWorkers(unittest.TestCase):
     def test_WRK_2_add_uses_the_next_free_id_and_never_wakes_the_critic(self):
         snap = snapshot(agent("worker-3", lifecycle="deleted"), workers=2)
@@ -73,9 +105,9 @@ class TestWorkers(unittest.TestCase):
         snap = snapshot(agent("worker-1", lifecycle="closed"))
         s, ev = turn_ended(snap, "worker-1", "Job result.")
         acts = decide(routing_module(), s, ev)
-        sent = assert_has(self, acts, Send, recipient="critic")
+        sent = assert_has(self, acts, Send, recipient="manager")
         assert_has(self, acts, Drop, message_id=sent.message.id, reason=DropReason.WORKER_CLOSED)
-        self.assertFalse(sent_to(acts, "critic"))
+        self.assertFalse(sent_to(acts, "manager"))
         acts = decide(W, snap, event(WorkerReopen, snap, "worker-1"))
         assert_has(self, acts, SetLifecycle, lifecycle=Lifecycle.OPEN)
         assert_none(self, acts, Send)  # WRK-6
@@ -87,7 +119,8 @@ class TestWorkers(unittest.TestCase):
         acts = decide(W, snap, event(WorkerDelete, snap, "worker-1"))
         self.assertEqual(acts[0].text.key, TextKey.ASK_JOBS_DELETE)
         acts = decide(W, snap, event(WorkerDelete, snap, "worker-1", jobs="finish"))
-        assert_has(self, acts, SetLifecycle, lifecycle=Lifecycle.DELETED)
+        assert_has(self, acts, SetLifecycle, agent="worker-1", lifecycle=Lifecycle.DELETED)
+        assert_has(self, acts, SetLifecycle, agent="critic", lifecycle=Lifecycle.DELETED)  # its critic goes with it
 
 
 class TestUnanswered(unittest.TestCase):
@@ -147,9 +180,8 @@ class TestSilence(unittest.TestCase):
         snap = snapshot(job("worker-1/j1", state="running"), silence=Silence(tries=2))
         assert_actions(self, run_tick(snap), [ResetSilence])
 
-    def test_scenario_5_a_silent_last_reply_does_not_hide_the_check(self):
-        snap, _ = turn_ended(snapshot(), "critic", reply=labels.parse("<silent/>", Role.CRITIC))
-        self.assertTrue(snap.turns["critic"].reply.silent)
+    def test_scenario_5_a_review_with_nothing_else_going_on_does_not_hide_the_check(self):
+        snap, _ = turn_ended(snapshot(), "critic", "Verdict: PASS")
         snap.now += 10
         assert_has(self, run_tick(snap), AskManagerToCheck)
 
@@ -295,7 +327,7 @@ class TestJobs(unittest.TestCase):
         snap.orch_started = T0 - 5000
         acts = run_tick(snap)
         assert_has(self, acts, ReportJob, job_id="worker-1/j1")
-        t = assert_has(self, acts, Tell, recipient="critic", key=TextKey.JOB_NO_PROGRESS).message
+        t = assert_has(self, acts, Tell, recipient="manager", key=TextKey.JOB_NO_PROGRESS).message
         self.assertEqual(t.text.values["minutes"], 61)
         snap.jobs["worker-1/j1"].reported = True
         self.assertEqual(find(run_tick(snap), ReportJob), [])
@@ -337,7 +369,7 @@ class TestMonitor(unittest.TestCase):
         assert_none(self, acts, Tell)
         self.assertEqual(assert_has(self, acts, SetWatch).watch.reported, Health.HEALTHY)
         s, acts = self.reply("Quiet for an hour.", Watch("worker-1", asked="c1", reported=Health.HEALTHY))
-        t = assert_has(self, acts, Tell, recipient="critic", key=TextKey.MONITOR_REPORT).message
+        t = assert_has(self, acts, Tell, recipient="manager", key=TextKey.MONITOR_REPORT).message
         self.assertEqual(t.text.values["health"], Health.QUIET)
         self.assertEqual(assert_has(self, acts, SetWatch).watch.reported, Health.QUIET)
         _, acts = self.reply("Quiet.", Watch("worker-1", asked="c1", reported=Health.QUIET, reported_at=T0 + 1300 - 600))
@@ -353,7 +385,7 @@ class TestMonitor(unittest.TestCase):
         assert_none(self, acts, Tell)
         self.assertEqual(assert_has(self, acts, SetWatch).watch.failures, 1)
         _, acts = self.reply("???", Watch("worker-1", asked="c1", failures=1))
-        assert_has(self, acts, Tell, recipient="critic", key=TextKey.NOBODY_WATCHES)
+        assert_has(self, acts, Tell, recipient="manager", key=TextKey.NOBODY_WATCHES)
         self.assertTrue(assert_has(self, acts, SetWatch).watch.told_unwatched)
         _, acts = self.reply("???", Watch("worker-1", asked="c1", failures=2, told_unwatched=True))
         assert_none(self, acts, Tell)
@@ -445,7 +477,7 @@ class TestReview2(unittest.TestCase):
         self.assertEqual(len(find(decide(S, s, ev, prior=r), CountRound)), 1)
         snap = rename(snapshot(job("worker-1/j1", state="running", started=T0 - 4000)))
         snap.orch_started = T0 - 5000
-        assert_has(self, run_tick(snap), Tell, recipient="reviewer", key=TextKey.JOB_NO_PROGRESS)
+        assert_has(self, run_tick(snap), Tell, recipient="lead", key=TextKey.JOB_NO_PROGRESS)
 
     def test_WRK_2_added_ids_must_be_plain_and_not_reserved(self):
         snap = snapshot()
@@ -453,7 +485,10 @@ class TestReview2(unittest.TestCase):
             acts = decide(W, snap, event(WorkerAdd, snap, bad))
             assert_has(self, acts, CommandReply, ok=False)
             assert_none(self, acts, AddWorker)
-        assert_has(self, decide(W, snap, event(WorkerAdd, snap, "worker-7")), AddWorker)
+        acts = decide(W, snap, event(WorkerAdd, snap, "worker-7"))
+        assert_has(self, acts, AddWorker, agent__id="worker-7")
+        c = assert_has(self, acts, AddWorker, agent__id="critic-worker-7").agent  # its own critic (docs/pairs.md)
+        self.assertEqual(c.role, Role.CRITIC)
 
     def test_JOB_2_an_ended_job_not_yet_with_its_worker_is_an_intermediate_ending_and_keeps_things_active(self):
         snap = snapshot(job("worker-1/j1", state="ended", ended=T0 - 5))
@@ -498,7 +533,7 @@ class TestMonitor2(unittest.TestCase):
         s, ev = turn_ended(snap, "monitor", error="transient", started_by=["c1"])
         acts = decide(S, s, ev)
         assert_has(self, acts, ToUser, key=TextKey.NOTE_MONITOR_FAILED)
-        assert_has(self, acts, Tell, recipient="critic", key=TextKey.NOBODY_WATCHES)
+        assert_has(self, acts, Tell, recipient="manager", key=TextKey.NOBODY_WATCHES)
         self.assertEqual(len(find(acts, SetWatch)), 1)
 
     def test_REC_10_a_failed_monitor_with_a_check_due_is_a_failure_with_one_setwatch(self):

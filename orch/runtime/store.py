@@ -40,7 +40,7 @@ from .contracts import (
     Assignment, Checklist, Clock, CloseGate, CloseTerminal, CommandReply, CountRound, Discarded,
     DiscussionPhase, Drop, DropReason, Ending, Event, FailAgent, Gate, GateKind, GoldenBoard, Hold, HoldAgent, HoldDecision, Intent,
     IntentState, Job, JobEnded, JobNoticed, JobsChecked, JobStarted, JobState, MarkFailed, MarkLost, Message,
-    MessageStatus, Milestone, ModelReported, NotifyReviewReady, OpenGate, OpenTerminal, ProcessExited, ProcRef,
+    MessageStatus, Milestone, ModelReported, OpenGate, OpenTerminal, ProcessExited, ProcRef,
     Received, RecordDecision, RefreshSession, Reject, Release, ReleaseAgent, Reply, ReportJob, Resend, ResetSilence,
     RestartSession, Retry, Role, SaveChoice, Send, SendFailed, SessionChange, SessionChanged, SessionRef,
     SetDiscussion, SetFinished, SetLifecycle, SetMilestones, SetWatch, Lifecycle, SmokeTest, Snapshot,
@@ -468,7 +468,6 @@ class _Change:
     # ---------------------------------------------------------------------------------------- actions
 
     def actions(self, actions: Sequence[Action]) -> None:
-        self.reviews = {a.milestone_id for a in actions if isinstance(a, NotifyReviewReady)}
         later = []
         for a in actions:
             if isinstance(a, (Hold, Release, Drop)) and a.message_id not in self.s.messages:
@@ -533,12 +532,13 @@ class _Change:
             frm, to = self.agent(m.sender), self.agent(m.recipient)
             if m.drop is not None or not (frm and to):
                 continue
-            if frm.role == Role.CRITIC and to.role == Role.WORKER:
+            if frm.role == Role.MANAGER and to.role in (Role.WORKER, Role.CRITIC):  # docs/pairs.md
                 line = next((ln.strip() for ln in m.body.splitlines() if ln.strip()), "")
                 if line:
                     to.assignment = Assignment(m.id, line[:160], self.now)
                 to.open_report, to.open_report_at = "", 0.0
-            elif frm.role == Role.WORKER and to.role == Role.CRITIC and m.key == TextKey.WORKER_FINAL:
+            elif frm.role in (Role.WORKER, Role.CRITIC) and to.role == Role.MANAGER \
+                    and m.key in (TextKey.WORKER_FINAL, TextKey.CRITIC_REPORT):
                 frm.open_report, frm.open_report_at = m.id, self.now
 
     def _do_Reject(self, a: Reject) -> None:
@@ -557,11 +557,6 @@ class _Change:
     def _do_AskManagerToCheck(self, a: AskManagerToCheck) -> None:
         self.s.silence.tries += 1
         self.s.silence.asked_at = self.now
-
-    def _do_NotifyReviewReady(self, a: NotifyReviewReady) -> None:
-        ms = self.milestone(a.milestone_id)
-        if ms:
-            ms.notified = a.digest
 
     def _do_Hold(self, a: Hold) -> None:
         m = self.message(a.message_id)
@@ -721,8 +716,6 @@ class _Change:
             was = old.pop(m.id, None)
             if was:
                 m.held_decision = was.held_decision
-                if m.id in self.reviews:
-                    m.notified = was.notified
         self.s.milestones = new + list(old.values())  # an id never disappears (MS-12)
 
     def _do_SetFinished(self, a: SetFinished) -> None:
@@ -811,7 +804,7 @@ class _Change:
         if t.triggers == [Trigger.USER_CHAT]:
             return "chat"
         if a.role == Role.MANAGER:
-            return ("review" if TextKey.CHECKLIST_COMPLETE in t.keys else "plan" if TextKey.PLAN_REQUEST in t.keys
+            return ("review" if {TextKey.CRITIC_REPORT, TextKey.REVIEW_RUBRIC_MISSING, TextKey.REVIEW_SCORE_LOW} & set(t.keys) else "plan" if TextKey.PLAN_REQUEST in t.keys
                     else "message")
         return {Role.CRITIC: "verify", Role.WORKER: "work", Role.MONITOR: "check"}.get(a.role, "audit")
 

@@ -32,7 +32,7 @@ class TestControls(RuntimeCase):
         self.assertFalse(self.state.paused)
 
     def test_S13_DISC_1_DISC_2_DISC_3_DISC_4_DISC_5_apply_and_discard(self):
-        self.cli(CRITIC).script(
+        self.cli(MANAGER).script(
             tell(W1, "Produce the sample.") + QUIET,
             Reply("Private progress." + tell(W1, "Draft instruction."), after=6),
             tell(W1, "Consolidated instruction.") + QUIET,
@@ -41,27 +41,27 @@ class TestControls(RuntimeCase):
         self.cli(W1).script(Reply("Sample ready.", after=4), "Consolidated work done.")
         self.start()
         self.assign()
-        self.chat(CRITIC, "Write the progress note.")
+        self.chat(MANAGER, "Write the progress note.")
         self.drain()
-        self.assertEqual(self.state.agents[CRITIC].status, C.AgentStatus.WRITING)
-        self.command(C.DiscussionStart, CRITIC)
+        self.assertEqual(self.state.agents[MANAGER].status, C.AgentStatus.WRITING)
+        self.command(C.DiscussionStart, MANAGER)
         self.advance(4)
-        self.assert_received_once(CRITIC, body="Sample ready.", key=C.TextKey.WORKER_FINAL, answered=False)
-        self.command(C.DiscussionApply, CRITIC, text="Apply the discussion.")
-        self.assertFalse(self.incoming(CRITIC, key=C.TextKey.DISCUSSION_APPLY))
+        self.assert_received_once(MANAGER, body="Sample ready.", key=C.TextKey.WORKER_FINAL, answered=False)
+        self.command(C.DiscussionApply, MANAGER, text="Apply the discussion.")
+        self.assertFalse(self.incoming(MANAGER, key=C.TextKey.DISCUSSION_APPLY))
         self.advance(4)
         self.advance(2)
         self.advance(2)
-        self.assert_received_once(CRITIC, key=C.TextKey.DISCUSSION_APPLY)
+        self.assert_received_once(MANAGER, key=C.TextKey.DISCUSSION_APPLY)
         self.assert_received_once(W1, body="Consolidated instruction.")
         self.assertFalse(self.incoming(W1, body="Draft instruction."))
         self.assertFalse(self.incoming(MANAGER, body="Private progress."))
-        self.command(C.DiscussionStart, CRITIC)
-        self.chat(CRITIC, "Try a draft and discard it.")
+        self.command(C.DiscussionStart, MANAGER)
+        self.chat(MANAGER, "Try a draft and discard it.")
         self.advance(2)
-        self.command(C.DiscussionEnd, CRITIC)
+        self.command(C.DiscussionEnd, MANAGER)
         self.advance(2)
-        self.assertNotIn(CRITIC, self.state.discussions)
+        self.assertNotIn(MANAGER, self.state.discussions)
         self.assertFalse(self.incoming(W1, body="Discard instruction."))
         self.assertFalse(self.incoming(MANAGER, body="Do not forward."))
 
@@ -98,8 +98,8 @@ class TestControls(RuntimeCase):
         session = self.state.agents[W1].session.session_id
         self.command(C.TerminalOpen, W1)
         self.assertIn(W1, self.state.terminals)
-        self.cli(CRITIC).script(tell(W1, "First held instruction.") + QUIET,
-                                tell(W1, "Second held instruction.") + QUIET)
+        self.cli(MANAGER).script(tell(W1, "First held instruction.") + QUIET,
+                                 tell(W1, "Second held instruction.") + QUIET)
         self.assign("First assignment.")
         self.assign("Second assignment.")
         self.assertFalse(self.incoming(W1, body="held instruction."))
@@ -125,7 +125,6 @@ class TestControls(RuntimeCase):
         self.assign()
         self.wait_for(lambda: bool(self.state.open_gates()), "milestone approval")
         review = next(g for g in self.state.open_gates() if g.kind == C.GateKind.MILESTONE)
-        initial_review = self.assert_received_once(MANAGER, key=C.TextKey.CHECKLIST_COMPLETE)
         old = self.state.milestone
         self.command(C.ChangeMilestones, text="Revise the output requirement.")
         self.wait_for(lambda: any(g.kind == C.GateKind.MILESTONE_CHANGE for g in self.state.open_gates()),
@@ -134,7 +133,6 @@ class TestControls(RuntimeCase):
         self.assertEqual(self.state.milestone.title, old.title)
         self.command(C.GateAnswer, gate_id=change.id, approve=True)
         self.advance(2)
-        self.assertEqual(self.cli(MANAGER).received.count(initial_review.id), 1)
         self.assert_received_once(MANAGER, key=C.TextKey.MILESTONE_CHANGE_REQUEST)
         self.assertTrue(self.state.gates[review.id].withdrawn)
         self.assertEqual(self.state.milestone.id, old.id)

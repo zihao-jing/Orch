@@ -206,25 +206,23 @@ class TestAddWorkerAndCommands(unittest.TestCase):
             self.assertEqual(cli.main(["stop", str(run_dir)]), 0)
             self.assertEqual(cli.main(["stop", "--agents", str(run_dir)]), 0)
             self.assertEqual(cli.main(["tell", str(run_dir), "critic", "Focus on tests."]), 1)
-            self.assertEqual(cli.main(["tell", str(run_dir), "worker-1", "Focus on tests."]), 0)
+            self.assertEqual(cli.main(["tell", str(run_dir), "worker-1", "Focus on tests."]), 1)  # docs/pairs.md
             self.assertEqual(cli.main(["approve", str(run_dir), "--note", "Looks good"]), 0)
             self.assertEqual(cli.main(["approve", str(run_dir), "--revise", "Add edge cases"]), 0)
             self.assertEqual(cli.main(["answer", str(run_dir), "q1", "Option B"]), 0)
 
         cmds = self._read_commands(run_dir)
-        self.assertEqual(len(cmds), 6)
+        self.assertEqual(len(cmds), 5)
         self.assertIsInstance(cmds[0], StopOrch)
         self.assertFalse(cmds[0].agents)
         self.assertIsInstance(cmds[1], StopOrch)
         self.assertTrue(cmds[1].agents)
-        self.assertIsInstance(cmds[2], CriticTell)
-        self.assertEqual((cmds[2].agent, cmds[2].text), ("worker-1", "Focus on tests."))
+        self.assertIsInstance(cmds[2], GateAnswer)
+        self.assertEqual((cmds[2].gate_id, cmds[2].approve, cmds[2].text), ("g-plan", True, "Looks good"))
         self.assertIsInstance(cmds[3], GateAnswer)
-        self.assertEqual((cmds[3].gate_id, cmds[3].approve, cmds[3].text), ("g-plan", True, "Looks good"))
+        self.assertEqual((cmds[3].gate_id, cmds[3].approve, cmds[3].text), ("g-plan", False, "Add edge cases"))
         self.assertIsInstance(cmds[4], GateAnswer)
-        self.assertEqual((cmds[4].gate_id, cmds[4].approve, cmds[4].text), ("g-plan", False, "Add edge cases"))
-        self.assertIsInstance(cmds[5], GateAnswer)
-        self.assertEqual((cmds[5].gate_id, cmds[5].text), ("q1", "Option B"))
+        self.assertEqual((cmds[4].gate_id, cmds[4].text), ("q1", "Option B"))
 
     def test_item3_N_UI_6_an_old_run_is_read_only(self):
         old_run = self.tmp / "old_run"

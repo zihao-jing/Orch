@@ -16,7 +16,6 @@ from . import contracts as C
 from .contracts import (Checklist, ChecklistStep, Milestone, MilestoneStatus as S, Snapshot, TextKey as K, TextRef)
 
 NAME = "milestones"
-REOPENED = "@reopened"  # Milestone.notified of a reopened milestone: no review until the critic says <done/> again
 
 
 # ------------------------------------------------------------------------------------------------ the checklist file
@@ -119,7 +118,7 @@ def merge(old: Sequence[Milestone], listed: Sequence[Tuple[str, str, str]]) -> L
 
 
 # the messages whose answer is a review of the milestone they name
-REVIEW_ASKS = (K.CHECKLIST_COMPLETE, K.GATE_ANSWERS, K.REVIEW_RUBRIC_MISSING, K.REVIEW_SCORE_LOW)
+REVIEW_ASKS = (K.GATE_ANSWERS, K.REVIEW_RUBRIC_MISSING, K.REVIEW_SCORE_LOW)
 
 class _Module:
     name = NAME
@@ -191,8 +190,6 @@ class _Run:
             self.reopen(ev)
         elif isinstance(ev, C.TurnEnded) and ev.agent == self.manager:
             self.manager_turn(ev)
-        elif isinstance(ev, C.TurnEnded) and self.snap.critic and ev.agent == self.snap.critic.id:
-            self.critic_turn(ev)
         self.gate_closed()
         self.upkeep()
         if self.dirty:
@@ -217,8 +214,7 @@ class _Run:
         self.out += [C.Send(msg), C.CommandReply(ev.id)]
 
     def reopen(self, ev: C.ReopenMilestone) -> None:
-        """MS-12, 14: a finished milestone becomes the current one again; an old <done/> does not count, so the manager
-        hears of it only after the critic says <done/> again."""
+        """MS-12, 14: a finished milestone becomes the current one again; the manager decides it again (docs/pairs.md)."""
         m = next((x for x in self.ms if x.id == ev.milestone_id), None)
         if m is None:
             return self.refuse(C.Refusal.UNKNOWN)
@@ -229,8 +225,7 @@ class _Run:
             for g in self.open_gate(C.GateKind.MILESTONE, old.id):
                 self.out.append(C.CloseGate(g.id, withdrawn=True))
             self.put(replace(old, status=S.PENDING, accepted=False))
-        self.put(replace(m, status=S.CURRENT, ended=0.0, accepted=False, notified=REOPENED, done_turn="", asked_to_fix="",
-                         refreshed=list(self.snap.agents)))
+        self.put(replace(m, status=S.CURRENT, ended=0.0, accepted=False, refreshed=list(self.snap.agents)))
         self.finished = False
         self.start_message(m)
         self.out.append(C.CommandReply(ev.id))
@@ -274,16 +269,6 @@ class _Run:
         if way:
             return self.change_reply(t, r, msgs, way)
         self.decision(t, r, msgs)
-
-    def critic_turn(self, ev: C.TurnEnded) -> None:
-        """MS-4: a critic turn that ends with <done/>, started in this milestone and not part of a discussion, starts
-        the review; `done_turn` is that turn. Its checklist does not matter."""
-        snap, m = self.snap, self.cur()
-        t = snap.turns.get(ev.agent)
-        if m is None or t is None or t.reply is None or not t.reply.done or t.status != C.TurnStatus.OK \
-                or t.started < m.started or snap.drafting(ev.agent):
-            return
-        self.put(replace(m, done_turn=t.id))
 
     def plan_reply(self, t: C.Turn, r: C.Reply, msgs: List[C.Message]) -> None:
         """Until there is a plan, any reply with a numbered list (and no question) is read as one: a gate to approve,
@@ -345,18 +330,18 @@ class _Run:
         return False
 
     def decision(self, t: C.Turn, r: C.Reply, msgs: List[C.Message]) -> None:
-        """MS-6, 9: rubric and score are kept; ACCEPT opens the approval gate; REVISE changes nothing here (the
-        critic unticks items, so the checklist changes). Only a turn that answers this milestone's review counts: a
-        late answer never decides a later or rewritten milestone. A PAUSE is held by gates and decided again."""
+        """MS-6, 9: rubric and score are kept; ACCEPT opens the approval gate; REVISE changes nothing here. The manager
+        runs the pairs and so says itself when a milestone is done (docs/pairs.md): a turn that began before the milestone
+        never decides it. A PAUSE is held by gates and decided again."""
         m = self.cur()
         if m is None:
             return
-        if r.rubric and self.asked(m, msgs, (K.MILESTONE_START,)):
+        if r.rubric:
             m = replace(m, rubric=list(r.rubric))
             self.put(m)
         if r.decision is None or m.accepted or self.open_gate(C.GateKind.MILESTONE, m.id):
             return
-        if m.notified in ("", REOPENED) or not self.asked(m, msgs, REVIEW_ASKS):
+        if t.started < m.started:
             return
         if any(isinstance(a, C.HoldDecision) and a.milestone_id == m.id and a.decision is not None for a in self.prior):
             return
@@ -369,8 +354,6 @@ class _Run:
 
     def accept(self, m: Milestone, t: C.Turn, r: C.Reply) -> None:
         s = self.snap.settings
-        if not m.rubric:
-            return self.tell_manager(K.REVIEW_RUBRIC_MISSING, {"milestone": m.id})
         if s.pass_score is not None and m.score is not None and m.score < s.pass_score:
             return self.tell_manager(K.REVIEW_SCORE_LOW, {"milestone": m.id,
                                                           "score": m.score, "pass_score": s.pass_score})
@@ -394,7 +377,7 @@ class _Run:
         snap = self.snap
         if isinstance(self.ev, C.DiscussionApply):
             # An accepted milestone awaiting user review is editable again; only a later
-            # decision can advance it. Keep the reviewed turn notified to avoid reopening it.
+            # decision can advance it.
             m = self.cur()
             if m and any(isinstance(a, C.CloseGate) and a.withdrawn and
                          snap.gates[a.gate_id].kind == C.GateKind.MILESTONE and
@@ -443,16 +426,14 @@ class _Run:
             if (m.title, m.text) != (old_cur.title, old_cur.text):
                 proposed = next((x for x in g.new if x.id == m.id), None)
                 open_gates = self.open_gate(C.GateKind.MILESTONE, m.id)
-                untaken = any(x.key == K.CHECKLIST_COMPLETE and x.drop is None and not x.answered_at
-                              and x.text.values.get("milestone") == m.id for x in self.snap.messages.values())
-                reviewing = bool(m.accepted or open_gates or untaken)
+                reviewing = bool(m.accepted or open_gates)
                 for og in open_gates:  # MS-13
                     self.out.append(C.CloseGate(og.id, withdrawn=True))
                 if reviewing:
                     self.note(K.NOTE_REVIEW_WITHDRAWN, {"milestone": m.id, "title": m.title})
-                # a rewritten milestone needs a <done/> of its own; the review is asked again only then
+                # a rewritten milestone is decided again from the start
                 self.put(replace(m, rubric=list(proposed.rubric) if proposed else [], score=None, accepted=False,
-                                 summary="", notified="" if reviewing else m.notified, done_turn=""))
+                                 summary=""))
         elif self.cur() is None:  # added after the last one (MS-14): starts like any other
             nxt = next((x for x in self.ms if x.status == S.PENDING), None)
             if nxt:
@@ -463,8 +444,8 @@ class _Run:
         """The milestone becomes the current one; the manager gets the usual first message (its reply carries the
         rubric)."""
         refreshed = [] if any(x.status == S.DONE for x in self.ms) else list(self.snap.agents)  # none at the very first
-        m = replace(m, status=S.CURRENT, started=self.snap.now, ended=0.0, accepted=False, notified="", done_turn="",
-                    asked_to_fix="", refreshed=refreshed)
+        m = replace(m, status=S.CURRENT, started=self.snap.now, ended=0.0, accepted=False,
+                    refreshed=refreshed)
         self.put(replace(m, checklist_path=self.checklist_path(m)))
         self.finished = False
         self.start_message(self.cur())
@@ -490,51 +471,6 @@ class _Run:
         if m.id not in {x.id for x in snap.milestones} or snap.milestone is None or snap.milestone.id != m.id:
             return  # started in this event: it is looked at in the next one
         self.refresh()
-        m, ck = self.cur(), snap.checklist
-        if ck.path != m.checklist_path:
-            return
-        if ck.error:  # the checklist does not start the review (MS-4), but a broken one is said to the critic
-            self.unreadable(m, ck)
-        elif m.asked_to_fix:
-            self.put(replace(m, asked_to_fix=""))
-        self.review(self.cur())
-
-    def quiet(self) -> bool:
-        """MS-4: no worker is writing, no message to a worker or the critic waits (the critic itself is not writing)."""
-        snap = self.snap
-        critic = snap.critic
-        if critic and critic.status == C.AgentStatus.WRITING:
-            return False
-        if any(w.status == C.AgentStatus.WRITING for w in snap.by_role(C.Role.WORKER)):
-            return False
-        team = {a.id for a in snap.agents.values() if a.role in (C.Role.WORKER, C.Role.CRITIC)}
-        return not any(x.recipient in team and x.status == C.MessageStatus.WAITING and x.drop is None
-                       for x in snap.messages.values())
-
-    def review(self, m: Milestone) -> None:
-        """MS-4: the manager is asked once for each <done/> (its turn is `done_turn`)."""
-        snap = self.snap
-        if not m.done_turn or m.done_turn == m.notified or m.accepted or snap.paused or self.finished \
-                or self.manager in snap.discussions:
-            return
-        if self.open_gate(C.GateKind.MILESTONE, m.id) or not self.quiet():
-            return
-        jobs = [f"{j.agent}: {j.label or j.id}" for j in snap.jobs.values() if j.state == C.JobState.RUNNING]
-        msg = C.Message(self.new_id(), C.ORCH, self.manager, trigger=C.Trigger.ORCH, text=TextRef(
-            K.CHECKLIST_COMPLETE, {"milestone": m.id, "text": m.text,
-                                   "rubric_path": rubric_path(snap.run.run_dir, self.ms, m), "jobs": jobs}))
-        self.out.append(C.NotifyReviewReady(msg, milestone_id=m.id, digest=m.done_turn))
-
-    def unreadable(self, m: Milestone, ck: Checklist) -> None:
-        """MS-2: not complete; the critic is asked to fix it, once for each problem, after it has had a turn."""
-        snap, critic = self.snap, self.snap.critic
-        t = snap.turns.get(critic.id) if critic else None
-        if critic is None or ck.error == m.asked_to_fix or t is None or t.started < m.started or not self.quiet():
-            return
-        self.put(replace(m, asked_to_fix=ck.error))
-        msg = C.Message(self.new_id(), C.ORCH, critic.id, trigger=C.Trigger.ORCH,
-                        text=TextRef(K.CHECKLIST_UNREADABLE, {"path": ck.path, "problem": ck.error}))
-        self.out.append(C.Send(msg))
 
     def refresh(self) -> None:
         """Assumption 3: at a milestone start, each agent's session is compacted or renewed once it is settled. An agent

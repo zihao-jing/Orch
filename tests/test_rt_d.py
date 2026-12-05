@@ -64,7 +64,7 @@ class TestScenario6(unittest.TestCase):
         gates_opened = [a.gate for a in acts if isinstance(a, OpenGate)]
         self.assertEqual([g.kind for g in gates_opened], ["question", "pause"])
         held = [a.message_id for a in r if isinstance(a, Hold)]
-        self.assertEqual(len(held), 3)
+        self.assertEqual(len(held), 2)  # the critic's and the worker's; no notice (docs/pairs.md)
         # the store applied it: two messages held, three gates open (a second question came earlier)
         q2 = gate("g2", text="Another?", options=["x", "y"])
         msgs = [message(f"h{i}", "critic" if i == 1 else "worker-1", sender="manager", status="waiting",

@@ -28,10 +28,36 @@ def decide(snap: Snapshot, event: Event, prior: Sequence[Action] = (),
         return _end(snap, event)
     if isinstance(event, WorkerReopen):
         return _reopen(snap, event)
-    # WRK-4: nothing another module sends now may reach a worker that is not open
+    # WRK-4: nothing another module sends now may reach a worker (or its critic) that is not open
     return [Drop(a.message.id, DropReason.WORKER_CLOSED) for a in prior
             if isinstance(a, Send) and a.message.recipient in snap.agents
-            and snap.agents[a.message.recipient].role == Role.WORKER and not snap.agents[a.message.recipient].is_open]
+            and snap.agents[a.message.recipient].role in (Role.WORKER, Role.CRITIC)
+            and not snap.agents[a.message.recipient].is_open] + _pair_up(snap, prior)
+
+
+def critic_for(snap: Snapshot, worker: Agent, like: Optional[Agent] = None) -> Optional[Agent]:
+    """A new critic for `worker` (docs/pairs.md), set up like `like`, or like the first critic."""
+    base = like or next(iter(snap.by_role(Role.CRITIC)), None)
+    if base is None:
+        return None
+    cid = f"critic-{worker.id}"
+    return Agent(cid, Role.CRITIC, cid, base.cwd, base.fresh_session, worker.lifecycle, choice=base.choice,
+                 choices=list(base.choices) or [base.choice])
+
+
+def _pair_up(snap: Snapshot, prior: Sequence[Action]) -> List[Action]:
+    """Every worker has its own critic: one without is given one (a run whose config names fewer critics)."""
+    if not snap.by_role(Role.CRITIC):
+        return []
+    adding = {a.agent.id for a in prior if isinstance(a, AddWorker)}
+    out: List[Action] = []
+    for w in snap.by_role(Role.WORKER):
+        if w.lifecycle == Lifecycle.DELETED or snap.critic_of(w.id) is not None or f"critic-{w.id}" in adding:
+            continue
+        c = critic_for(snap, w)
+        if c is not None and c.id not in snap.agents:
+            out.append(AddWorker(c, next(iter(snap.by_role(Role.CRITIC))).id))
+    return out
 
 
 def _refuse(cmd: Any, why: Refusal) -> List[Action]:
@@ -72,6 +98,10 @@ def _add(snap: Snapshot, cmd: WorkerAdd, models: Optional[Dict[str, Any]] = None
     acts: List[Action] = [AddWorker(agent, like.id)]
     if picked is not None:
         acts.append(SaveChoice(wid, picked))   # its agent.yaml names the chosen model
+    base = snap.critic_of(like.id) or next(iter(snap.by_role(Role.CRITIC)), None)
+    critic = critic_for(snap, agent, base)
+    if critic is not None and critic.id not in snap.agents:  # its own reviewer (docs/pairs.md)
+        acts.append(AddWorker(critic, base.id))
     return acts + [CommandReply(cmd.id, data={"agent": wid})]
 
 
@@ -109,9 +139,13 @@ def _end(snap: Snapshot, cmd: Any) -> List[Action]:
     if running and cmd.jobs == JobsChoice.STOP:
         acts += [StopJob(j.id) for j in running]  # no notice to the critic: its reminder shows the worker as stopped
     acts.append(SetLifecycle(a.id, target))
+    critic = snap.critic_of(a.id)
+    pair = {a.id} | ({critic.id} if critic else set())
+    if critic is not None and critic.lifecycle != Lifecycle.DELETED:  # its critic goes with it
+        acts.append(SetLifecycle(critic.id, target))
     # WRK-4: what is still on its way to it is recorded, never sent; late results of it are not routed
     acts += [Drop(m.id, DropReason.WORKER_CLOSED) for m in snap.messages.values()
-             if m.recipient == a.id and (m.open or m.status == MessageStatus.WAITING) and m.drop is None]
+             if m.recipient in pair and (m.open or m.status == MessageStatus.WAITING) and m.drop is None]
     acts.append(CommandReply(cmd.id))
     return acts
 
@@ -125,7 +159,9 @@ def _reopen(snap: Snapshot, cmd: WorkerReopen) -> List[Action]:
         return _refuse(cmd, Refusal.DELETED)
     if a.is_open:
         return _refuse(cmd, Refusal.ALREADY)
-    return [SetLifecycle(a.id, Lifecycle.OPEN), CommandReply(cmd.id)]
+    critic = snap.critic_of(a.id)
+    again = [SetLifecycle(critic.id, Lifecycle.OPEN)] if critic is not None and critic.lifecycle == Lifecycle.CLOSED else []
+    return [SetLifecycle(a.id, Lifecycle.OPEN)] + again + [CommandReply(cmd.id)]
 
 
 class _Module:

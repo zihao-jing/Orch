@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 from .contracts import (BrokenLabel, Decision, Health, OutMessage, Problem, Question, Reply, Role)
 
 MANAGER_LABELS = ("message", "question", "pause", "rubric", "score", "decision", "summary")
-CRITIC_LABELS = ("message", "silent", "done")
+CRITIC_LABELS: Tuple[str, ...] = ()  # a critic answers the manager in plain text (docs/pairs.md)
 LABELS = {Role.MANAGER: MANAGER_LABELS, Role.CRITIC: CRITIC_LABELS}
 # every name some role used to have: one the role no longer has is REMOVED
 KNOWN = set(MANAGER_LABELS) | {"silent", "done", "state", "plan", "checklist", "verdict", "wait-job", "no-wait", "preference",
@@ -141,8 +141,6 @@ def _read(reply: Reply, name: str, attrs: Dict[str, str], body: str) -> Optional
     """Put one well-formed label into the reply; a Problem if its content is unusable."""
     if name == "silent":
         reply.silent = True
-    elif name == "done":
-        reply.done = True
     elif name == "pause":
         reply.pauses.append(body)
     elif not body:

@@ -13,26 +13,29 @@ something concrete.
 - Every agent's program stays open and Orch sends each message at once, also while the agent writes. A message waits
   only while the user's questions are not all answered, while a terminal or a discussion holds its recipient, or for
   a model switch. Statuses: waiting, delivered, answered, failed. Messages to the user and notices end at delivered.
-- Each agent knows only its upper level, which it sees as its user: worker → critic → manager → user. Workers do not
-  know about each other or about the manager. Nothing names one worker to another.
-- The critic writes only `<message to="…">`, `<silent/>` and `<done/>`; untagged text goes to the manager. A worker has no labels:
-  its whole reply goes to the critic, or to the user in a user chat (never on to the critic). The manager writes `<message to>`, `<question>`,
-  `<pause>`, `<rubric>` and a decision in reviews; untagged text goes to the user. `<silent/>` means nothing needs the
-  manager or the user. A broken label goes back to its sender once, then on, marked as broken.
-- A reply with a `<question>` forwards nothing to the critic or workers. With several questions, the answers go to the
+- Each agent knows only the manager, which it sees as its user; the manager's user is the user. Each worker has
+  its own critic (`critic-<worker>`). A worker and its critic exchange nothing directly, and nothing names one worker
+  to another.
+- Workers and critics have no labels. A worker's whole reply goes to the manager, or to the user in a user chat. A
+  critic's whole reply goes to the manager; it never sees the worker's report and answers PASS or FAIL per item,
+  ending with `Verdict: PASS` or `Verdict: FAIL`. The manager writes `<message to>`, `<question>`, `<pause>`,
+  `<rubric>` and a decision; untagged text goes to the user. `<silent/>` means nothing needs the user. A broken
+  label goes back to its sender once, then on, marked as broken.
+- A reply with a `<question>` forwards nothing to workers or critics. With several questions, the answers go to the
   manager in one message once all are answered. Every pause has an open gate.
-- The critic assigns work one query at a time. A final worker reply always goes to the critic. A worker that needs an
-  answer asks the critic in plain text and ends its turn.
-- Workers start long jobs with their program's own background option. A reply sent while a job runs goes to the critic
-  marked as not ready for review. When the job ends, the worker's session is woken (by its program, or by Orch about a
+- The manager splits a milestone into one task per worker, writes each task's rubric in its task board, and asks a
+  worker's critic to check named files against it. A worker that needs an answer asks the manager in plain text and
+  ends its turn. Orch cuts a report over 1500 characters (a review over 4000) and points to the full reply.
+- Workers start long jobs with their program's own background option. A reply sent while a job runs is recorded but
+  does not wake the manager. When the job ends, the worker's session is woken (by its program, or by Orch about a
   minute later). A job that ended without a result is lost, and the worker is asked to check.
-- The checklist of a milestone is the critic's own file. When the critic ends a report with `<done/>`, no worker
-  writes and no message waits, Orch asks the manager to review, against the manager's own rubric; an ordinary critic
-  message never starts a review. A review keeps the rubric and scores.
+- The manager decides a milestone itself. It keeps the rubric when a task fails; after two or three failed rounds it
+  changes the approach instead. An item counts as impossible only when the worker proves it and its critic confirms
+  the proof; then the manager asks the user.
 - If nothing is active, Orch asks the manager to check, up to three times, then opens a pause gate. An agent writing
   with no output, tool or job for 40 minutes is restarted in its session once.
 - A failed request is retried, then the agent moves to a backup model; on a new session the old model (or, failing
-  that, the upper level) writes a handover. After a restart of Orch, a message in doubt is checked before it is sent
+  that, the manager, or for the manager the user) writes a handover. After a restart of Orch, a message in doubt is checked before it is sent
   again, so a resend after a restart is expected and is not a duplicate.
 - In a discussion or a terminal, the agent talks only with the user; what it writes to others then is not sent. When
   the user applies the discussion, the agent writes the others what was agreed. Short reminders at the end of a message are Orch's.

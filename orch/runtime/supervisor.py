@@ -15,7 +15,7 @@ from .contracts import (
     TurnStatus, USER, Watch, WakeWorker, new_id)
 
 NAME = "supervisor"
-_WORKER_REPLIES = (TextKey.WORKER_FINAL, TextKey.WORKER_INTERMEDIATE)  # a chat's reply is no longer sent to the critic
+_WORKER_REPLIES = (TextKey.WORKER_FINAL, TextKey.WORKER_INTERMEDIATE)  # a chat's reply stays with the user
 
 
 def decide(snap: Snapshot, event: Event, prior: Sequence[Action] = ()) -> List[Action]:
@@ -51,10 +51,10 @@ def _reachable(snap: Snapshot, name: str) -> Optional[Agent]:
 
 
 def _rounds(snap: Snapshot, ev: Event, prior: Sequence[Action]) -> List[Action]:
-    """SIL-5: each worker reply routing sends to the critic is one round; every multiple of the limit opens a gate."""
+    """SIL-5: each worker reply routing sends to the manager is one round; every multiple of the limit opens a gate."""
     dropped = {a.message_id for a in prior if isinstance(a, Drop)}
     ids = [a.message.id for a in prior if type(a) is Send and a.message.key in _WORKER_REPLIES
-           and snap.critic is not None and a.message.recipient == snap.critic.id and a.message.id not in dropped]
+           and snap.manager is not None and a.message.recipient == snap.manager.id and a.message.id not in dropped]
     if not ids:
         return []
     acts: List[Action] = [CountRound(i) for i in ids]
@@ -77,7 +77,7 @@ def _lost(snap: Snapshot, ev: JobsChecked) -> List[Action]:
 
 
 def _monitor_reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
-    """REC-10: read the check's answer. Unreadable or failed twice: the critic is told. Unhealthy: told once per
+    """REC-10: read the check's answer. Unreadable or failed twice: the manager is told. Unhealthy: told once per
     change of status, then at most hourly. Healthy: nothing."""
     mon, turn = snap.agents.get(ev.agent), snap.turns.get(ev.agent)
     if mon is None or mon.role != Role.MONITOR or turn is None or turn.status == TurnStatus.STOPPED:
@@ -92,13 +92,13 @@ def _monitor_reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
         out.actions.append(SetWatch(_watch_failed(snap, out, mon, w, "unreadable" if turn.reply else "error")))
         return out.actions
     nw = replace(w, asked="", checked_at=ev.at, health=health, failures=0, told_unwatched=False)
-    critic = snap.critic
+    lead = snap.manager  # who runs the worker (docs/pairs.md)
     if health == Health.HEALTHY:
         nw = replace(nw, reported=Health.HEALTHY)
-    elif critic and (w.reported != health or ev.at - w.reported_at >= snap.settings.report_every):
+    elif lead and (w.reported != health or ev.at - w.reported_at >= snap.settings.report_every):
         worker = snap.agents.get(w.worker)
         minutes = int((ev.at - worker.last_output) // 60) if worker and worker.last_output else 0
-        out.add(Tell, critic.id, TextKey.MONITOR_REPORT, {"worker": w.worker, "health": health, "minutes": minutes},
+        out.add(Tell, lead.id, TextKey.MONITOR_REPORT, {"worker": w.worker, "health": health, "minutes": minutes},
                 needs_answer=False, body=turn.reply.text)
         nw = replace(nw, reported=health, reported_at=ev.at)
     out.actions.append(SetWatch(nw))
@@ -106,11 +106,11 @@ def _monitor_reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
 
 
 def _watch_failed(snap: Snapshot, out: "_Out", mon: Agent, w: Watch, why: str) -> Watch:
-    """One failed check: shown to the user; the second one in a row tells the critic that nobody watches."""
-    failures, told, critic = w.failures + 1, w.told_unwatched, snap.critic
+    """One failed check: shown to the user; the second one in a row tells the manager that nobody watches."""
+    failures, told, lead = w.failures + 1, w.told_unwatched, snap.manager
     out.add(ToUser, USER, TextKey.NOTE_MONITOR_FAILED, {"monitor": mon.id, "worker": w.worker, "why": why})
-    if failures >= 2 and not told and critic:
-        out.add(Tell, critic.id, TextKey.NOBODY_WATCHES, {"worker": w.worker}, needs_answer=False)
+    if failures >= 2 and not told and lead:
+        out.add(Tell, lead.id, TextKey.NOBODY_WATCHES, {"worker": w.worker}, needs_answer=False)
         told = True
     return replace(w, asked="", checked_at=snap.now, failures=failures, told_unwatched=told)
 
@@ -217,8 +217,8 @@ class _Timers:
 
     # JOB-6
     def no_progress(self) -> None:
-        s, critic = self.snap, self.snap.critic
-        if critic is None:
+        s, lead = self.snap, self.snap.manager
+        if lead is None:
             return
         for j in s.jobs.values():
             w = s.agents.get(j.agent)
@@ -227,7 +227,7 @@ class _Timers:
             quiet = self.now - self.base(j.started, j.last_progress)
             if quiet >= s.settings.job_quiet_after:
                 self.out.actions.append(ReportJob(j.id))
-                self.out.add(Tell, critic.id, TextKey.JOB_NO_PROGRESS,
+                self.out.add(Tell, lead.id, TextKey.JOB_NO_PROGRESS,
                              {"worker": w.id, "job": j.label or j.id, "minutes": int(quiet // 60)}, needs_answer=False)
 
     # REC-10: one check at a time, of a worker that is at work; one SetWatch per worker

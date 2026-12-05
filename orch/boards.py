@@ -47,7 +47,7 @@ CHECKLIST_HEAD = ("# Checklist\n\n"
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 _HEADING = re.compile(r"^\s{0,3}#{2,4}\s+(.*?)\s*#*\s*$")
 _MARK = re.compile(r"^\[( |x|X|✓|✔)\]\s*")
-_STEP = re.compile(r"(?i)^step\b")
+_STEP = re.compile(r"(?i)^(?:step|task)\b")  # a task of the manager's board is a step (docs/pairs.md)
 
 
 def digest(text: str) -> str:

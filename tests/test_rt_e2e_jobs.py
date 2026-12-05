@@ -1,9 +1,9 @@
-from rt_e2e_helpers import C, CRITIC, QUIET, W1, W2, Reply, RuntimeCase, tell
+from rt_e2e_helpers import CRITIC, C, LEAD, QUIET, W1, W2, Reply, RuntimeCase, tell
 
 
 class TestJobs(RuntimeCase):
     def test_S02_JOB_2_JOB_3_JOB_4_worker_receives_guidance_and_self_wakes(self):
-        self.cli(CRITIC).script(tell(W1, "Train.") + QUIET, tell(W1, "Keep the log.") + QUIET, QUIET)
+        self.cli(LEAD).script(tell(W1, "Train.") + QUIET, tell(W1, "Keep the log.") + QUIET, QUIET)
         worker = self.cli(W1).script(Reply("Training started.", jobs=["train"]), "Log kept.")
         self.start()
         self.assign()
@@ -12,21 +12,24 @@ class TestJobs(RuntimeCase):
         self.assertEqual(self.state.turns[W1].ending, C.Ending.INTERMEDIATE)
         self.advance()
         self.advance()
-        self.assert_received_once(CRITIC, body="Training started.", key=C.TextKey.WORKER_INTERMEDIATE)
+        # docs/pairs.md: "job still running" is recorded for the dashboard, never sent to the manager
+        self.assertEqual(self.incoming(LEAD, key=C.TextKey.WORKER_INTERMEDIATE), [])
+        self.chat(LEAD, "Tell it to keep the log.")
+        self.advance(2)
         self.assert_received_once(W1, body="Keep the log.")
         self.assertEqual(self.state.jobs[f"{W1}/train"].state, C.JobState.RUNNING)
         worker.job_end("train", wake="Training complete.")
         self.advance()
         self.advance(2)
         self.advance(61)
-        self.assert_received_once(CRITIC, body="Training complete.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="Training complete.", key=C.TextKey.WORKER_FINAL)
         self.assertFalse(self.incoming(W1, key=C.TextKey.JOB_WAKEUP))
         self.assertTrue(self.state.jobs[f"{W1}/train"].woke)
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.IDLE)
 
     def test_S03_JOB_5_ended_job_without_wake_gets_one_fallback(self):
         worker = self.cli(W1).script(Reply("Started.", jobs=["train"]), "Result after fallback.")
-        self.cli(CRITIC).script(tell(W1, "Train.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Train.") + QUIET)
         self.start()
         self.assign()
         self.advance(2)
@@ -38,12 +41,12 @@ class TestJobs(RuntimeCase):
         self.advance(2)
         self.advance(62)
         self.assert_received_once(W1, key=C.TextKey.JOB_WAKEUP)
-        self.assert_received_once(CRITIC, body="Result after fallback.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="Result after fallback.", key=C.TextKey.WORKER_FINAL)
         self.assertTrue(self.state.jobs[f"{W1}/train"].woke)
 
     def test_S03_JOB_6_JOB_7_lost_job_is_found_and_worker_checks_it(self):
         worker = self.cli(W1).script(Reply("Started.", jobs=["train"]), "Checked for a partial result.")
-        self.cli(CRITIC).script(tell(W1, "Train.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Train.") + QUIET)
         self.start()
         self.assign()
         self.advance(2)
@@ -51,12 +54,12 @@ class TestJobs(RuntimeCase):
         for _ in range(4):
             self.advance(61)
         self.assert_received_once(W1, key=C.TextKey.JOB_LOST)
-        self.assert_received_once(CRITIC, body="Checked for a partial result.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="Checked for a partial result.", key=C.TextKey.WORKER_FINAL)
         self.assertEqual(self.state.jobs[f"{W1}/train"].state, C.JobState.LOST)
 
     def test_S16_WRK_3_WRK_4_WRK_5_WRK_6_close_finish_late_result_reopen(self):
         worker = self.cli(W1).script(Reply("Running audit.", jobs=["audit"]), "Back to work.")
-        self.cli(CRITIC).script(tell(W1, "Audit.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Audit.") + QUIET)
         self.start()
         self.assign()
         self.advance(2)
@@ -68,12 +71,12 @@ class TestJobs(RuntimeCase):
         worker.job_end("audit", wake="Late audit result.")
         self.advance(2)
         self.assertEqual(self.state.turns[W1].text, "Late audit result.")
-        self.assertEqual(self.incoming(CRITIC, body="Late audit result."), [])
+        self.assertEqual(self.incoming(LEAD, body="Late audit result."), [])
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.CLOSED)
-        received = list(self.cli(CRITIC).received)
+        received = list(self.cli(LEAD).received)
         self.command(C.WorkerReopen, W1)
         self.advance(2)
-        self.assertEqual(self.cli(CRITIC).received, received)
+        self.assertEqual(self.cli(LEAD).received, received)
         self.chat(W1, "Resume with the same context.")
         self.advance(2)
         self.assert_received_once(W1, body="Resume with the same context.")
@@ -83,7 +86,7 @@ class TestJobs(RuntimeCase):
     def start_stalled_worker(self, *, tools=(), jobs=()):
         worker = self.cli(W1)
         worker.script(Reply("", ends=False, tools=list(tools), jobs=list(jobs)), Reply("", ends=False))
-        self.cli(CRITIC).script(tell(W1, "Process input.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Process input.") + QUIET)
         self.start()
         self.assign()
         self.advance()
@@ -101,7 +104,7 @@ class TestJobs(RuntimeCase):
         self.advance(2)
         self.assertEqual(len(worker.starts), 2)
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.FAILED)
-        self.assert_received_once(CRITIC, key=C.TextKey.WORKER_FAILED)  # the critic answers it (REC-3: reassigns)
+        self.assert_received_once(LEAD, key=C.TextKey.WORKER_FAILED)  # the critic answers it (REC-3: reassigns)
 
     def test_S17_SIL_4_long_tool_is_not_frozen(self):
         worker, _ = self.start_stalled_worker(tools=["slow tool"])

@@ -65,7 +65,7 @@ class World:
         a.proc = ProcRef(pid=200 + self.n, started=self.s.now, stream=f"{agent_id}-{self.n}")
         return self.ev(SessionChanged, agent_id, session_id=ref.session_id, change=change)
 
-    def message(self, mid: str, to: str = W, sender: str = "critic", **kw: Any) -> Message:
+    def message(self, mid: str, to: str = W, sender: str = "manager", **kw: Any) -> Message:
         self.n += 1
         kw.setdefault("status", "waiting")
         m = message(mid, to, sender, created=self.s.now, seq=1000 + self.n, **kw)
@@ -213,7 +213,7 @@ class TestRetry(unittest.TestCase):
         acts = w.end(error="billing", started_by=["m1"])
         assert_has(self, acts, MarkFailed, agent=W)
         assert_has(self, acts, OpenGate, gate__id=f"op-{GateCause.BILLING}-{W}")
-        told = assert_has(self, acts, Send, recipient="critic", key=TextKey.WORKER_FAILED)
+        told = assert_has(self, acts, Send, recipient="manager", key=TextKey.WORKER_FAILED)
         self.assertTrue(told.message.needs_answer)
         assert_has(self, acts, ToUser, key=TextKey.NOTE_AGENT_FAILED)
         self.assertFalse([x for x in acts if getattr(x, "agent", "") == "worker-2"])
@@ -234,7 +234,7 @@ class TestRetry(unittest.TestCase):
             w.taken(go.message.id)
             acts = w.end("critic", error="transient", started_by=[go.message.id])
         assert_has(self, acts, OpenGate, gate__id=f"op-{GateCause.AGENT_FAILED}-critic")
-        assert_none(self, acts, Send, key=TextKey.WORKER_FAILED)
+        assert_has(self, acts, Send, recipient="manager", key=TextKey.WORKER_FAILED)  # the manager runs the pair
 
     def test_REC_4_with_a_running_job_it_keeps_trying_in_the_open_program(self):
         w = world(job())
@@ -261,7 +261,7 @@ class TestRetry(unittest.TestCase):
         acts = smoke(w, choice=CODEX)
         self.assertEqual(assert_has(self, acts, StartSwitch).switch.step, SwitchStep.OPENING)
         w.opened()
-        req = assert_has(self, w.log[-3:], Send, recipient="critic", key=TextKey.HANDOVER_REQUEST_CRITIC)
+        req = assert_has(self, w.log[-3:], Send, recipient="manager", key=TextKey.HANDOVER_REQUEST_CRITIC)
         w.taken(req.message.id)
         w.later(1)
         w.message("i1", body="Go on with step 3.")
@@ -416,7 +416,7 @@ class TestSwitch(unittest.TestCase):
         fail_five_times(self, w)
         smoke(w)
         w.opened()
-        req = [m for m in w.to("critic") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
+        req = [m for m in w.to("manager") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
         self.assertEqual(req.text.values["agent"], W)
         acts = w.later(w.s.settings.handover_wait)
         g = assert_has(self, acts, OpenGate, gate__cause=GateCause.HANDOVER).gate
@@ -453,7 +453,7 @@ class TestSwitch(unittest.TestCase):
         w.s.messages["u1"].status = MessageStatus.ANSWERED
         smoke(w)
         acts = w.opened()
-        req = assert_has(self, acts, Send, recipient="critic", key=TextKey.HANDOVER_REQUEST_CRITIC)
+        req = assert_has(self, acts, Send, recipient="manager", key=TextKey.HANDOVER_REQUEST_CRITIC)
         w.taken(req.message.id)
         w.message("i1", body="Continue at step 3.")
         acts = w.later(1)
@@ -463,7 +463,7 @@ class TestSwitch(unittest.TestCase):
         assert_has(self, acts, Drop, message_id="old", reason=DropReason.REPLACED)
         again = assert_has(self, acts, Send, key=TextKey.MESSAGE_AGAIN)
         self.assertIn("Also log the loss.", again.message.body)
-        self.assertNotIn("Train the model.", again.message.body)  # the critic's: the instruction replaces it
+        self.assertNotIn("Train the model.", again.message.body)  # the manager's: the instruction replaces it
         self.assertIn(HoldReason.SWITCH, w.a().holds)  # until MESSAGE_AGAIN is out
         w.sent(again.message.id)
         assert_has(self, w.later(1), ReleaseAgent, reason=HoldReason.SWITCH)
@@ -488,7 +488,7 @@ class TestSwitch(unittest.TestCase):
         w.later(1)
         smoke(w)
         w.opened()
-        req = [m for m in w.to("critic") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
+        req = [m for m in w.to("manager") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
         w.taken(req.id)
         w.message("i1", body="Go on.")
         w.later(1)
@@ -559,7 +559,7 @@ def scenario_12() -> Tuple[World, List[Any]]:
         w.end(status="stopped", started_by=["u1"])
 
     def request_taken(w: World) -> None:
-        req = [m for m in w.to("critic") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
+        req = [m for m in w.to("manager") if m.key == TextKey.HANDOVER_REQUEST_CRITIC][0]
         w.taken(req.id)
         w.later(1)
 
@@ -585,7 +585,7 @@ def scenario_12() -> Tuple[World, List[Any]]:
 
 class TestRestart(unittest.TestCase):
     def outcome(self, w: World) -> List[Tuple[str, Any, str]]:
-        return [(m.recipient, m.key, m.body) for r in (W, "critic") for m in w.to(r)]
+        return [(m.recipient, m.key, m.body) for r in (W, "manager") for m in w.to(r)]
 
     def test_REC_7_scenario_12_a_restart_at_each_step_loses_and_doubles_nothing(self):
         w, steps = scenario_12()

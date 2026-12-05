@@ -167,9 +167,8 @@ class _Decide:
                 or HoldReason.STOPPED in a.holds or HoldReason.TERMINAL in a.holds)
 
     def upper(self, a: Agent) -> Optional[Agent]:
-        if a.role == Role.WORKER:
-            return self.s.critic
-        return self.s.manager if a.role == Role.CRITIC else None
+        """Workers and critics answer to the manager (docs/pairs.md)."""
+        return self.s.manager if a.role in (Role.WORKER, Role.CRITIC) else None
 
     def history(self, a: Agent) -> bool:
         return a.session is not None and a.id in self.s.turns
@@ -325,12 +324,12 @@ class _Decide:
             self.add(AdvanceSwitch(replace(sw, step=F, step_at=self.now, error=why)))
         self.hold(a, HoldReason.SEND_FAILED)
         self.release(a, HoldReason.SWITCH)
-        if a.role not in WORKING:  # the monitor: the supervisor tells the critic (REC-10)
+        if a.role not in WORKING:  # the monitor: the supervisor tells the manager (REC-10)
             return
         if not a.failed_why:  # else it never worked since they were told
-            critic = self.s.critic
-            if a.role == Role.WORKER and critic is not None and critic.is_open:
-                self.send(critic.id, TextKey.WORKER_FAILED, {
+            lead = self.s.manager
+            if a.role in (Role.WORKER, Role.CRITIC) and lead is not None and lead.is_open:
+                self.send(lead.id, TextKey.WORKER_FAILED, {
                     "worker": a.id, "why": why, "assignment": a.assignment.line if a.assignment else ""})
             self.send(USER, TextKey.NOTE_AGENT_FAILED, {"agent": a.id, "why": why}, kind=ToUser)
         values: Dict[str, Any] = {"agent": a.id, "why": why}
@@ -655,7 +654,7 @@ class _Decide:
         if up is None or not up.is_open or self.down(up):
             return self.ask_user(a, sw, up)
         why = sw.error or str(sw.reason)
-        if a.role == Role.WORKER:
+        if a.role in (Role.WORKER, Role.CRITIC):
             mid = self.send(up.id, TextKey.HANDOVER_REQUEST_CRITIC, {
                 "agent": a.id, "why": why, "assignment": a.assignment.line if a.assignment else ""})
         else:
@@ -663,7 +662,7 @@ class _Decide:
         self.step(sw, H, handover_by=up.id, handover_request=mid)
 
     def ask_user(self, a: Agent, sw: Switch, up: Optional[Agent]) -> None:
-        by = up.id if up else ("critic" if a.role == Role.WORKER else "manager")
+        by = up.id if up else "manager"
         self.add(OpenGate(self.op_gate(a, GateCause.HANDOVER, TextKey.GATE_HANDOVER, {"agent": a.id, "by": by})))
         self.step(sw, H, handover_by=USER)
 

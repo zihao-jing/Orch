@@ -2,40 +2,42 @@
 
 An orchestrator for teams of CLI coding agents (Claude Code, Codex, OpenCode, Qoder, and other shell CLIs).
 
-A project keeps its team in `.orch/`: a **manager**, a **critic**, one or more **workers**, a **monitor**, and an
-**auditor**. Orch keeps each agent's CLI session open across turns, delivers messages immediately, routes finished
-work through the critic, pauses at gates only where you asked to decide or approve, and records the full run under
-`.orch/runs/` with a live web dashboard.
+A project keeps its team in `.orch/`: a **manager**, one or more **workers**, each paired with its own **critic**, a
+**monitor**, and an **auditor**. Orch keeps each agent's CLI session open across turns, delivers messages
+immediately, pauses at gates only where you asked to decide or approve, and records the full run under `.orch/runs/`
+with a live web dashboard.
 
 ```
-              you ◀──── plan & milestone gates, questions, pauses ───┐
-               │                                                     │
-               ▼ approvals, answers, discussions, direct chat        │
-<project>/.orch/agents/                                              │
-  manager/ ── milestone instructions ──▶ critic/ ── tasks & review ──▶ worker(s)/
-     ▲                                     │  ▲                          │
-     └────────── reports, questions ───────┘  └─── replies, questions ───┘
-                                              ▲
-                                         monitor/ (unhealthy checks)
+            you ◀──── plan, rubric & milestone approvals, questions, pauses
+             │
+             ▼
+          manager ── task + rubric ──▶ worker-1        (short report: status and paths) ──▶ manager
+             │    ── "check these files against Task 1" ──▶ critic-worker-1 (verdict per item) ──▶ manager
+             └──── the same for worker-2 / critic-worker-2, ...
 ```
+
+A worker and its critic never write to each other; everything goes through the manager. The design and its reasons are
+in `docs/pairs.md`.
 
 ## Roles
 
-Each agent knows only its own upper level (`worker → critic → manager → you`), which it sees as its user:
+Workers and critics know only the manager, which they see as their user; the manager's user is you:
 
-- **manager**: reads the goal (`goal.md`), proposes the numbered milestone plan, sets each milestone's rubric
-  (`<rubric>`; Orch keeps it in the run folder as `rubric-<N>.md` and never shows it to the critic), reviews each
-  completed milestone (`<score>`, `<decision>ACCEPT|REVISE|PAUSE</decision>`), maintains the golden board
-  (`.orch/golden.md`), and talks to you (`<summary>`, `<question>`, `<pause>`).
-- **critic** (`verifier` in code): keeps the steps and checklist of the manager's current instruction in the run
-  folder (`checklist-<N>.md`), assigns work to workers (`<message to="worker-1">`, or `to="worker-1, worker-2"` for
-  the same text to several), checks finished work, and reports to the manager. It ends a report with `<done/>` when
-  the work it was given is finished and checked, and adds `<silent/>` when nothing needs the manager. It never sees
-  the golden board: the manager writes the rules that matter into its instructions.
-- **worker** (one or more): makes changes in the repository, starts long commands with its CLI's own background
-  option, asks the critic in plain text when blocked, and sends its whole reply to the critic.
+- **manager**: reads the goal (`goal.md`), proposes the numbered milestone plan, splits each milestone into tasks
+  with checkable rubrics in its task board (`checklist-<N>.md` in the run folder, shown on the dashboard), asks you
+  to confirm each rubric before the work starts, hands tasks to workers and review requests to their critics
+  (`<message to="worker-1">`, `<message to="critic-worker-1">`), decides each milestone
+  (`<decision>ACCEPT|REVISE|PAUSE</decision>`), keeps the golden board (`.orch/golden.md`), and talks to you
+  (`<summary>`, `<question>`, `<pause>`). When a task keeps failing it must find a new way, not soften the rubric.
+- **worker** (one or more): does the task until every rubric item holds, starts long commands with its CLI's own
+  background option, and reports in a few lines (status, paths). Orch cuts a longer report and gives the manager
+  the path of the whole reply. An item counts as impossible only with a proof, which its critic checks.
+- **critic** (`verifier` in code; one per worker, `critic-<worker>` unless the config pairs them): checks the files
+  the manager names against the rubric, item by item, and answers `Verdict: PASS` or `FAIL`. It never sees the
+  worker's report, never writes to the worker and never changes files. Neither workers nor critics see the golden
+  board: the manager brings what matters into each rubric.
 - **monitor**: watches long-running worker turns and background jobs, reporting only unhealthy checks (`quiet`,
-  `off-track`, `stopped`) with evidence (never verdicts, at most 3 lines) to the critic.
+  `off-track`, `stopped`) with evidence (never verdicts, at most 3 lines) to the manager.
 - **auditor**: sits outside the team; every `audit_every` rounds (and at the end of a run) it reads a digest of how
   the agents communicate and updates `agents/auditor/audit.md` without judging the task or messaging any agent.
 
@@ -181,12 +183,11 @@ orch stop . --agents                  # close Orch and stop all running agents a
   including into a running turn when the CLI supports live steering (Claude Code, Codex app-server, OpenCode) or as
   soon as the turn finishes (Qoder).
 - **Background jobs.** Workers start long commands using their CLI's native background option. When a turn ends with
-  a job still running, Orch marks the reply *intermediate* (`waiting for job`) and forwards it to the critic; when
-  the job finishes, the worker continues and its final reply goes to the critic for review.
-- **Milestone review.** When the critic ends a report with `<done/>`, no worker is writing and no message is
-  waiting, Orch asks the manager to review the milestone against its rubric (`rubric-<N>.md`). An ACCEPT below the
-  pass score (`min_score`, 4.5 by default) is not accepted; the manager writes the critic what to fix. After an
-  accepted milestone Orch waits for your approval (except in night mode). After the last milestone is approved, the
+  a job still running, Orch marks the reply *intermediate* (`waiting for job`) and shows it on the dashboard only;
+  when the job finishes, the worker continues and its final report goes to the manager.
+- **Milestone review.** When every task of the milestone has passed its critic's check, the manager reviews the
+  milestone and decides. An ACCEPT with a score below the pass score (`min_score`, 4.5 by default) is not accepted.
+  After an accepted milestone Orch waits for your approval (except in night mode). After the last milestone is approved, the
   run stays open as `finished` with sessions preserved so you can add further milestones.
 - **Clean restart.** Closing Orch (Ctrl-C or `orch stop`; the dashboard has no close button) leaves running agents and background jobs alive.
   `orch run --resume` reconnects to the running processes, catches up on any output written while Orch was closed,
@@ -240,7 +241,7 @@ Start the dashboard with `orch run --serve [--open]` or inspect saved runs any t
 | `orch status <target> [--latest]` | List runs under an output folder or config (`--latest` shows only the latest per monitor) |
 | `orch show <target> [-m MONITOR] [--round N] [--turn ID] [--width 90]` | Print rounds and turns of a run, or `--turn` for one turn's full input, output, and stderr |
 | `orch stop <target> [-m MONITOR] [--agents]` | Close Orch for a run (`--agents` also stops the running agents and their jobs) |
-| `orch tell <target> <agent> <message> [-m MONITOR]` | Send a critic instruction to a worker; replies return to the critic. Use dashboard Talk for human messages. Pass `-` to read stdin. |
+| `orch tell <target> <agent> <message>` | Retired: tasks come from the manager (docs/pairs.md). Use dashboard Talk to write an agent. |
 | `orch audit [target] [--monitor MONITOR] [--digest]` | Queue an immediate audit on the running Orch, or `--digest` to print the digest without a model call |
 | `orch terminal [target] [agent] [--monitor MONITOR]` | Open an agent's session (default: manager) in your terminal while Orch holds its messages |
 | `orch report <target> [-m MONITOR]` | Regenerate static HTML reports (`report.html` and `index.html`) |

@@ -1,7 +1,7 @@
 import time
 from unittest.mock import patch
 
-from rt_e2e_helpers import BACKUP, C, CLAUDE, CRITIC, QUIET, W1, Reply, RuntimeCase, tell
+from rt_e2e_helpers import CRITIC, BACKUP, C, CLAUDE, LEAD, QUIET, W1, Reply, RuntimeCase, tell
 
 
 class PowerLoss(BaseException):
@@ -42,7 +42,7 @@ class TestRestart(RuntimeCase):
         self.run_send_crash(True)
 
     def test_S09_REC_7_REC_9_reconnect_during_work(self):
-        self.cli(CRITIC).script(tell(W1, "Prepare results.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Prepare results.") + QUIET)
         worker = self.cli(W1).script(Reply("First pass running.", jobs=["pass"]), "Follow-up.")
         self.start()
         self.assign()
@@ -54,7 +54,7 @@ class TestRestart(RuntimeCase):
         self.start(resume=True)
         self.advance(2)
         self.assert_received_once(W1, body="Prepare results.")
-        self.assert_received_once(CRITIC, body="First pass finished.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="First pass finished.", key=C.TextKey.WORKER_FINAL)
         self.assertEqual(self.state.agents[W1].session.session_id, session)
         self.assertEqual(len(worker.starts), 1)
         self.assertTrue(self.state.jobs[f"{W1}/pass"].woke)
@@ -62,7 +62,7 @@ class TestRestart(RuntimeCase):
     def test_S09_REC_7_REC_8_reconnect_cross_backend_backup(self):
         self.add_agent(W1, choice=BACKUP, backups=(CLAUDE,))
         self.agents[W1].choices = [CLAUDE, BACKUP]
-        self.cli(CRITIC).script(tell(W1, "Run on backup.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Run on backup.") + QUIET)
         worker = self.cli(W1, "codex").script(Reply("Backup result.", after=8))
         self.start()
         self.assign()
@@ -74,7 +74,7 @@ class TestRestart(RuntimeCase):
         self.start(resume=True)
         self.advance(2)
         self.assert_received_once(W1, body="Run on backup.", backend="codex")
-        self.assert_received_once(CRITIC, body="Backup result.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="Backup result.", key=C.TextKey.WORKER_FINAL)
         self.assertEqual(self.state.agents[W1].session.session_id, session)
         self.assertEqual(self.state.agents[W1].choice.backend, "codex")
         self.assertEqual(len(worker.starts), 1)
@@ -85,8 +85,8 @@ class TestRestart(RuntimeCase):
         self.cli(W1).script(Reply("Job running.", jobs=["switch-job"]), Reply("", ends=False),
                             "Resume the job from checkpoints.")
         self.cli(W1, "codex").script(Reply("Restarted on backup.", after=4))
-        self.cli(CRITIC).script(tell(W1, "Compute the matrix.") + QUIET, QUIET,
-                                tell(W1, "Resume from the persisted checkpoint.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Compute the matrix.") + QUIET,  # the worker's "job running" is not sent on
+                              tell(W1, "Resume from the persisted checkpoint.") + QUIET)
         self.start()
         self.assign()
         self.advance()
@@ -152,7 +152,7 @@ class TestRestart(RuntimeCase):
         self.add_agent(W1, backups=(BACKUP,))
         self.smoke_replies["codex"].append(Reply(error=C.ErrorClass.BILLING, after=0))
         self.cli(W1).script(Reply("Job still running.", jobs=["train"]))
-        self.cli(CRITIC).script(tell(W1, "Keep the job running.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Keep the job running.") + QUIET)
         self.start()
         self.assign()
         self.advance(2)

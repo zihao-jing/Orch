@@ -1,4 +1,4 @@
-from rt_e2e_helpers import BACKUP, C, CLAUDE, CRITIC, QUIET, W1, W2, Reply, RuntimeCase, tell
+from rt_e2e_helpers import CRITIC, BACKUP, C, CLAUDE, LEAD, QUIET, W1, W2, Reply, RuntimeCase, tell
 
 
 class TestModels(RuntimeCase):
@@ -43,7 +43,7 @@ class TestModels(RuntimeCase):
         self.settings.retry_waits = [2]
         self.cli(W1).script("Main ready.", *[Reply(error=C.ErrorClass.TRANSIENT) for _ in range(self.settings.retries)], "Main resumed.")
         self.cli(W1, "codex").script("Backup ready.")
-        self.cli(CRITIC).script(tell(W1, "Run the experiment.") + QUIET,
+        self.cli(LEAD).script(tell(W1, "Run the experiment.") + QUIET,
                                 tell(W1, "Recover with the clean dataset.") + QUIET)  # a chat with a worker is not shown to the critic
         self.start()
         self.chat(W1, "Establish main session.")
@@ -51,7 +51,7 @@ class TestModels(RuntimeCase):
         old = self.state.agents[W1].session.session_id
         self.assign()
         self.wait_for(lambda: self.state.agents[W1].choice == BACKUP, "backup choice", limit=100, real_io=True)
-        self.assert_received_once(CRITIC, key=C.TextKey.HANDOVER_REQUEST_CRITIC)
+        self.assert_received_once(LEAD, key=C.TextKey.HANDOVER_REQUEST_CRITIC)
         self.assert_received_once(W1, body="Recover with the clean dataset.", backend="codex")
         self.assertNotEqual(self.state.agents[W1].session.session_id, old)
         errors = [ev for ev in self.cli(W1).log if isinstance(ev, C.TurnEnded)
@@ -67,13 +67,13 @@ class TestModels(RuntimeCase):
         self.settings.smoke_every = 1800
         self.cli(W1).script(Reply(error=C.ErrorClass.BILLING), "Billing restored.")
         self.cli(W2).script("Independent result.")
-        self.cli(CRITIC).script(tell(W1, "Use primary quota.") + tell(W2, "Produce an independent result.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Use primary quota.") + tell(W2, "Produce an independent result.") + QUIET)
         self.start()
         self.assign()
         self.advance(2)
         self.advance(2)
         self.assert_received_once(W2, body="Produce an independent result.")
-        self.assert_received_once(CRITIC, body="Independent result.", key=C.TextKey.WORKER_FINAL)
+        self.assert_received_once(LEAD, body="Independent result.", key=C.TextKey.WORKER_FINAL)
         gates = [g for g in self.state.open_gates() if g.agent == W1 and g.kind == C.GateKind.OPERATIONAL]
         self.assertEqual(len(gates), 1)
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.FAILED)
@@ -94,7 +94,7 @@ class TestModels(RuntimeCase):
         # The backup stays unavailable through the initial probe and both periodic probes.
         self.smoke_replies["codex"].extend((unavailable, unavailable, unavailable))
         self.cli(W1).script(Reply(error=C.ErrorClass.BILLING), "Primary quota restored.")
-        self.cli(CRITIC).script(tell(W1, "Start billing test.") + QUIET)
+        self.cli(LEAD).script(tell(W1, "Start billing test.") + QUIET)
         self.start()
         self.assign()
         self.wait_for(lambda: bool(self.state.open_gates()), "gate after both choices fail", real_io=True)

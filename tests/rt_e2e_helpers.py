@@ -12,8 +12,9 @@ from orch.runtime.adapters.mock import ALL_CAPS, FakeClock, MockAdapter, MockCLI
 from orch.runtime.engine import Engine
 
 MANAGER, CRITIC, W1, W2 = "manager", "critic", "worker-1", "worker-2"
+LEAD = MANAGER  # who hands out the work and hears the workers (docs/pairs.md)
 BACKUP = replace(CODEX, name="backup")
-QUIET = "<silent/>"
+QUIET = ""  # the lead's reply that says nothing to the user
 
 
 def tell(recipient, text):
@@ -72,7 +73,7 @@ class RuntimeCase(unittest.TestCase):
         )
         for option in (choice, *backups):
             bank = self.banks.setdefault(option.backend, {})
-            default = Reply(QUIET if name == CRITIC else "" if name == MANAGER else "Done.")
+            default = Reply("Verdict: PASS" if name == CRITIC else "" if name == MANAGER else "Done.")
             caps = replace(ALL_CAPS, shares_terminal=True) if option.backend == "codex" else ALL_CAPS
             cli = MockCLI(self.clock, name, caps=caps, default=default)
             # Independent backends must not reuse the same mock process stream or session ID.
@@ -120,7 +121,7 @@ class RuntimeCase(unittest.TestCase):
         return self.command(C.Chat, target, text=text)
 
     def assign(self, text="Begin the work."):
-        self.chat(CRITIC, text)
+        self.chat(LEAD, text)
         self.advance(2)
 
     def advance(self, seconds=1):

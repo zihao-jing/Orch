@@ -301,7 +301,7 @@ class EngineTest(unittest.TestCase):
                 self.path = Path(directory)
                 worker, entry = self.cli(caps=replace(ALL_CAPS, wakes_itself=wakes, sends_while_writing=steer),
                                          backend=backend)
-                critic, other = self.cli("critic", backend="mock")
+                lead, other = self.cli("manager", backend="mock")  # a worker reports to the manager (docs/pairs.md)
                 worker.script(Reply("Training in the background.", jobs=["train"]), "Training finished.")
                 engine = self.engine([entry, other], tick_s=1)
                 self.chat(engine, "Train.")
@@ -319,7 +319,7 @@ class EngineTest(unittest.TestCase):
                 engine.step()
                 self.assertTrue(engine.store.snapshot().jobs["worker-1/train"].woke)
                 self.assertEqual(engine.store.snapshot().turns[entry.id].text, "Training finished.")
-                self.assertTrue(critic.sent)
+                self.assertTrue(lead.sent)
                 engine.close()
 
     def test_SendFailed_is_saved_and_recovery_retries(self):

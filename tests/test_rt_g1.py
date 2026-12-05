@@ -77,110 +77,41 @@ class TestChecklistFile(unittest.TestCase):
         self.assertEqual(a.digest, b.digest)
 
 
-class TestUnreadable(unittest.TestCase):
-    def snap(self, **kw):
-        s = base(ck(error="missing", complete=False), **kw)
-        s.turns["critic"] = turn("critic", ended=T0 - 5, status="ok")
-        return s
-
-    def test_MS_2_the_critic_is_asked_to_fix_it_once(self):
-        s = self.snap()
-        actions = decide(module(), s, tick(s))
-        send = assert_has(self, actions, Send, recipient="critic", key=K.CHECKLIST_UNREADABLE)
-        self.assertEqual(send.message.text.values["problem"], "missing")
-        self.assertEqual(ms_of(actions)[0].asked_to_fix, "missing")
-        s2 = snapshot(milestone("m1", checklist_path=CK, started=T0 - 500, asked_to_fix="missing"),
-                      ck(error="missing", complete=False), agent("critic"))
-        self.assertEqual(decide(module(), s2, tick(s2)), [])
-
-    def test_MS_2_not_before_the_critic_had_a_turn(self):
-        s = base(ck(error="missing", complete=False))
-        assert_none(self, decide(module(), s, tick(s)), Send)
-
-    def test_MS_2_an_unreadable_checklist_never_notifies_the_manager(self):
-        s = self.snap()
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-
-
-DONE = "r001-t01-critic"  # the turn of the critic that ended with <done/> (the default turn id of the helpers)
 
 
 class TestReviewTrigger(unittest.TestCase):
-    def test_MS_4_a_done_turn_tells_the_manager_once(self):
-        s = base(milestone("m1", checklist_path=CK, started=T0 - 500, done_turn=DONE))
-        n = assert_has(self, decide(module(), s, tick(s)), NotifyReviewReady, milestone_id="m1", digest=DONE,
-                       recipient="manager")
-        self.assertEqual(n.message.key, K.CHECKLIST_COMPLETE)
-        self.assertEqual(n.message.text.values["milestone"], "m1")
-        self.assertEqual(n.message.text.values["rubric_path"], "/run/rubric-1.md")
-        s2 = base(milestone("m1", checklist_path=CK, notified=DONE, done_turn=DONE))
-        assert_none(self, decide(module(), s2, tick(s2)), NotifyReviewReady)
+    """docs/pairs.md: the manager runs the pairs and says itself when a milestone is done; nothing a critic writes
+    and no checklist starts a review."""
 
-    def test_MS_4_a_ticked_checklist_without_a_done_turn_tells_nothing(self):
-        s = base()  # the checklist is complete, the critic never said <done/>
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-
-    def test_MS_4_a_critic_done_turn_starts_the_review(self):
+    def test_pairs_a_critic_turn_starts_no_review(self):
         s = base(milestone("m1", checklist_path=CK, started=T0 - 500))
-        s, ev = turn_ended(s, "critic", reply=Reply(untagged="All done.", done=True))
+        s, ev = turn_ended(s, "critic", reply=Reply(untagged="Verdict: PASS"))
         actions = decide(module(), s, ev)
-        self.assertEqual(ms_of(actions)[0].done_turn, DONE)
-        assert_has(self, actions, NotifyReviewReady, milestone_id="m1", digest=DONE)
+        assert_none(self, actions, Send)
 
-    def test_MS_4_a_done_turn_before_the_milestone_started_does_not_count(self):
+    def test_pairs_a_ticked_board_or_an_unreadable_one_tells_nobody(self):
+        for c in (ck(), ck(error="missing", complete=False)):
+            s = base(c)
+            s.turns["critic"] = turn("critic", ended=T0 - 5, status="ok")
+            self.assertEqual(decide(module(), s, tick(s)), [])
+
+    def test_pairs_the_managers_accept_in_the_milestone_opens_the_gate(self):
+        s = base(milestone("m1", checklist_path=CK, started=T0 - 500))
+        s, ev = turn_ended(s, "manager", reply=Reply(untagged="All tasks passed.", decision="ACCEPT"))
+        g = assert_has(self, pipeline(s, ev), OpenGate)
+        self.assertEqual((g.gate.kind, g.gate.milestone), ("milestone", "m1"))
+
+    def test_pairs_an_accept_from_a_turn_begun_before_the_milestone_does_not_count(self):
         s = base(milestone("m1", checklist_path=CK, started=T0 - 10))
-        s, ev = turn_ended(s, "critic", reply=Reply(untagged="All done.", done=True))  # started at T0 - 30
-        self.assertEqual(find(decide(module(), s, ev), NotifyReviewReady), [])
-
-    def test_MS_4_a_second_done_turn_asks_again_and_no_other_turn_does(self):
-        s = base(milestone("m1", checklist_path=CK, started=T0 - 500, notified=DONE, done_turn=DONE))
-        s, ev = turn_ended(s, "critic", reply=Reply(untagged="Not yet.", done=False))
-        self.assertEqual(find(decide(module(), s, ev), NotifyReviewReady), [])
-        s, ev = turn_ended(s, "critic", reply=Reply(untagged="All done.", done=True))
-        s.turns["critic"].id = "r002-t01-critic"
-        actions = decide(module(), s, ev)
-        self.assertEqual(ms_of(actions)[0].done_turn, "r002-t01-critic")
-        assert_has(self, actions, NotifyReviewReady, digest="r002-t01-critic")
-
-    def test_MS_4_waits_while_a_worker_writes_or_a_message_waits(self):
-        s = base(milestone("m1", checklist_path=CK, done_turn=DONE), agent("worker-1", status="writing"))
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-        s = base(milestone("m1", checklist_path=CK, done_turn=DONE),
-                 message("w1", "worker-1", "critic", status="waiting", sent_at=0.0))
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-
-    def test_MS_4_running_jobs_do_not_block_and_are_shown(self):
-        s = base(milestone("m1", checklist_path=CK, done_turn=DONE), job("worker-1/j1"))
-        n = assert_has(self, decide(module(), s, tick(s)), NotifyReviewReady)
-        self.assertEqual(n.message.text.values["jobs"], ["worker-1: train.py"])
-
-    def test_MS_4_not_while_paused_or_after_the_manager_accepted(self):
-        s = base(paused=True)
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-        s = base(milestone("m1", checklist_path=CK, accepted=True))
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
-
-    def test_scenario_5_MS_4_silent_done_reply_still_offers_the_review(self):
-        s = base(milestone("m1", checklist_path=CK, started=T0 - 500))
-        reply = Reply(untagged="All done.", silent=True, done=True, messages=[OutMessage("worker-1", "Thanks.")])
-        s, ev = turn_ended(s, "critic", reply=reply)
-        assert_has(self, decide(module(), s, ev), NotifyReviewReady, milestone_id="m1")
-
-    def test_MS_5_an_ordinary_critic_message_never_starts_a_review(self):
-        s = base(ck(complete=False))
-        s, ev = turn_ended(s, "critic", "Is this what you meant?")
-        self.assertEqual(decide(module(), s, ev), [])
-
-    def test_MS_5_no_review_for_rounds_without_progress(self):
-        s = base(ck(complete=False), rounds=4000)
-        self.assertEqual(decide(module(), s, tick(s)), [])
+        s, ev = turn_ended(s, "manager", reply=Reply(untagged="Done.", decision="ACCEPT"))  # began at T0 - 30
+        self.assertEqual(find(pipeline(s, ev), OpenGate), [])
 
 
 def review_snap(extra=(), **kw):
     """The manager has been told; its reply to that is the event."""
-    m = message("n1", "manager", key=K.CHECKLIST_COMPLETE,
+    m = message("n1", "manager", key=K.CRITIC_REPORT,
                 values={"milestone": "m1", "title": "Milestone m1", "text": "It works."})
-    return base(milestone("m1", checklist_path=CK, notified="d1", rubric=["works"]), m, *extra, **kw)
+    return base(milestone("m1", checklist_path=CK, rubric=["works"]), m, *extra, **kw)
 
 
 def manager_reply(s, **kw):
@@ -196,22 +127,14 @@ class TestDecision(unittest.TestCase):
         m = ms_of(actions)[0]
         self.assertEqual((m.accepted, m.score, m.summary, m.status), (True, 4.5, "Good.", "current"))
 
-    def test_MS_6_accept_without_a_rubric_asks_for_it(self):
+    def test_pairs_accept_needs_no_milestone_rubric(self):
+        """The rubrics are the tasks' (the manager's board); a milestone needs none of its own."""
         s = review_snap()
         s.milestones[0].rubric = []
-        s, ev = manager_reply(s, decision="ACCEPT", score=4.0)
+        s, ev = manager_reply(s, decision="ACCEPT")
         actions = pipeline(s, ev)
-        assert_has(self, actions, Send, recipient="manager", key=K.REVIEW_RUBRIC_MISSING)
-        assert_none(self, actions, OpenGate)
-        # the answer to that message is a review: its rubric is kept and its ACCEPT opens the gate (live run S)
-        ask = assert_has(self, actions, Send, recipient="manager", key=K.REVIEW_RUBRIC_MISSING).message
-        s.messages["rm"] = message("rm", "manager", key=ask.key, values=ask.text.values)
-        s, ev = turn_ended(s, "manager", reply=Reply(untagged="Verdict.", decision="ACCEPT", score=4.8,
-                                                     rubric=["works"]), started_by=["rm"])
-        actions = pipeline(s, ev)
+        assert_none(self, actions, Send, recipient="manager", key=K.REVIEW_RUBRIC_MISSING)
         self.assertEqual(assert_has(self, actions, OpenGate).gate.kind, "milestone")
-        self.assertEqual(ms_of(actions)[0].rubric, ["works"])
-
     def test_MS_6_the_rubric_of_a_reply_is_kept(self):
         s, ev = manager_reply(review_snap(), decision="ACCEPT", rubric=["a", "b"], score=3.0)
         self.assertEqual(ms_of(pipeline(s, ev))[0].rubric, ["a", "b"])
@@ -226,17 +149,12 @@ class TestDecision(unittest.TestCase):
                                                    "score": 2.0, "pass_score": 3.0})
         self.assertFalse(ms_of(actions)[0].accepted)
 
-    def test_MS_7_revise_changes_nothing_and_the_review_waits_for_a_new_done(self):
+    def test_MS_7_revise_changes_nothing(self):
         s, ev = manager_reply(review_snap(), decision="REVISE", score=2.0)
         actions = pipeline(s, ev)
         assert_none(self, actions, OpenGate)
         assert_none(self, actions, Send, recipient="critic")
         self.assertFalse(ms_of(actions)[0].accepted)
-        s2 = base(milestone("m1", checklist_path=CK, notified=DONE, done_turn=DONE, score=2.0))
-        self.assertEqual(decide(module(), s2, tick(s2)), [])
-        s3 = base(milestone("m1", checklist_path=CK, notified=DONE, done_turn="r002-t01-critic"))
-        assert_has(self, decide(module(), s3, tick(s3)), NotifyReviewReady, digest="r002-t01-critic")
-
     def test_MS_8_pause_decision_is_held_by_gates_and_decided_again_after_it(self):
         s, ev = manager_reply(review_snap(), decision="PAUSE")
         actions = pipeline(s, ev)
@@ -291,7 +209,7 @@ class TestApproval(unittest.TestCase):
         assert_has(self, actions, ToUser, key=K.NOTE_FINISHED)
 
     def test_MS_14_a_finished_run_gets_no_review_trigger(self):
-        s = snapshot(milestone("m1", "done", checklist_path=CK, notified=""), ck(), finished=True)
+        s = snapshot(milestone("m1", "done", checklist_path=CK), ck(), finished=True)
         self.assertEqual(decide(module(), s, tick(s)), [])
 
     def test_assumption_3_next_milestone_compacts_the_settled_critic(self):
@@ -362,8 +280,8 @@ class TestPlan(unittest.TestCase):
         assert_has(self, actions, RecordDecision)
         self.assertEqual(ms_of(actions)[0].status, "current")
         # a milestone the manager accepts at night is approved at once and the next one starts
-        s2 = snapshot(milestone("m1", checklist_path=CK, notified="d1", rubric=["r"]), milestone("m2", "pending"),
-                      message("n1", "manager", key=K.CHECKLIST_COMPLETE, values={"milestone": "m1", "title": "Milestone m1", "text": "It works."}),
+        s2 = snapshot(milestone("m1", checklist_path=CK, rubric=["r"]), milestone("m2", "pending"),
+                      message("n1", "manager", key=K.CRITIC_REPORT, values={"milestone": "m1", "title": "Milestone m1", "text": "It works."}),
                       ck(), night=True)
         s2, ev2 = manager_reply(s2, decision="ACCEPT", score=5.0)
         actions = decide(module(), s2, ev2)
@@ -467,7 +385,7 @@ class TestChange(unittest.TestCase):
 
     def test_MS_13_an_open_review_or_approval_of_the_changed_milestone_is_withdrawn(self):
         s = change_snap()
-        s.milestones[0].accepted, s.milestones[0].notified = True, "d1"
+        s.milestones[0].accepted = True
         s.gates["gm"] = gate("gm", "milestone", milestone="m1")
         s, g = self.proposal(s, "1. [m1] Better — new test\n2. [m2] Second — old\n", rubric=["c"])
         actions = self.approve(s, g)
@@ -489,19 +407,12 @@ class TestChange(unittest.TestCase):
         self.assertEqual((start.message.text.values["milestone"], start.message.text.values["last_title"]), ("m2", "One"))
 
     def test_MS_14_an_old_completed_run_can_be_reopened(self):
-        s = snapshot(milestone("m1", "done", checklist_path=CK, done_turn=DONE), ck(), finished=True)
+        s = snapshot(milestone("m1", "done", checklist_path=CK), ck(), finished=True)
         actions = decide(module(), s, event(ReopenMilestone, s, "", milestone_id="m1"))
         m = ms_of(actions)[0]
-        self.assertEqual((m.status, m.done_turn), ("current", ""))
+        self.assertEqual(m.status, "current")
         assert_has(self, actions, SetFinished, finished=False)
         assert_has(self, actions, CommandReply, ok=True)
-        assert_none(self, actions, NotifyReviewReady)  # an old <done/> does not count
-        again = snapshot(milestone("m1", "current", checklist_path=CK, notified="@reopened"), ck())
-        assert_none(self, decide(module(), again, tick(again)), NotifyReviewReady)
-        again = snapshot(milestone("m1", "current", checklist_path=CK, notified="@reopened", done_turn="r002-t01-critic"),
-                         ck())
-        assert_has(self, decide(module(), again, tick(again)), NotifyReviewReady, digest="r002-t01-critic")
-
     def test_MS_14_only_a_finished_milestone_can_be_reopened(self):
         s = snapshot(milestone("m1", checklist_path=CK), ck())
         assert_has(self, decide(module(), s, event(ReopenMilestone, s, "", milestone_id="m1")), CommandReply, ok=False)
@@ -522,25 +433,13 @@ class TestReview1(unittest.TestCase):
     """The review round (MS-6, 9, 13) with the real modules in the engine's order."""
 
     def test_MS_6_a_late_accept_never_decides_a_later_milestone(self):
-        old = message("n1", "manager", key=K.CHECKLIST_COMPLETE, values=CV)  # asked about m1
-        s = base(milestone("m1", "done"), milestone("m2", checklist_path=CK, notified="d9", rubric=["r"]), old)
-        s, ev = manager_reply(s, decision="ACCEPT", score=5.0)
+        old = message("n1", "manager", key=K.CRITIC_REPORT, values=CV)  # asked about m1
+        s = base(milestone("m1", "done"), milestone("m2", checklist_path=CK, started=T0 - 10, rubric=["r"]), old)
+        s, ev = manager_reply(s, decision="ACCEPT", score=5.0)  # its turn began at T0 - 30
         actions = pipeline(s, ev)
         self.assertEqual(find(actions, OpenGate), [])
         self.assertFalse(any(m.accepted for m in (ms_of(actions) or [])))
 
-    def test_MS_13_an_answer_about_a_rewritten_milestone_is_ignored(self):
-        old = message("n1", "manager", key=K.CHECKLIST_COMPLETE, values={**CV, "title": "Before"})
-        s = review_snap([old])
-        s, ev = manager_reply(s, decision="ACCEPT", score=5.0) if False else turn_ended(
-            s, "manager", reply=Reply(untagged="V.", decision="ACCEPT", score=5.0), started_by=["n1"])
-        self.assertEqual(find(pipeline(s, ev), OpenGate), [])
-
-    def test_MS_13_nor_one_after_the_review_was_withdrawn(self):
-        s = review_snap()
-        s.milestones[0].notified = ""
-        s, ev = manager_reply(s, decision="ACCEPT", score=5.0)
-        self.assertEqual(find(pipeline(s, ev), OpenGate), [])
 
     def test_MS_6_a_second_accept_of_an_accepted_milestone_opens_no_second_gate(self):
         s = review_snap()
@@ -555,10 +454,9 @@ class TestReview1(unittest.TestCase):
         s, ev = turn_ended(s, "manager", reply=Reply(untagged="Rubric.", rubric=["a"]), started_by=["st"])
         self.assertEqual(ms_of(pipeline(s, ev))[0].rubric, ["a"])
 
-    def test_MS_6_a_rubric_in_a_chat_reply_changes_nothing(self):
+    def test_MS_6_a_rubric_in_any_manager_reply_is_kept(self):
         s, ev = turn_ended(base(), "manager", reply=Reply(untagged="Chat.", rubric=["a"]))
-        self.assertIsNone(ms_of(pipeline(s, ev)))
-
+        self.assertEqual(ms_of(pipeline(s, ev))[0].rubric, ["a"])
     def test_MS_6_approval_needs_the_message_that_carries_it_and_the_milestone_still_accepted(self):
         s = TestApproval().snap()
         s.milestones[0].accepted = False  # withdrawn meanwhile
@@ -602,10 +500,6 @@ class TestReview1(unittest.TestCase):
         s.terminals.clear()
         s.discussions["critic"] = Discussion("critic")
         self.assertEqual(find(decide(module(), s, tick(s)), RefreshSession), [])
-
-    def test_MS_4_the_review_waits_while_the_manager_is_in_a_discussion(self):
-        s = base(Discussion("manager"))
-        assert_none(self, decide(module(), s, tick(s)), NotifyReviewReady)
 
 
 class TestLists(unittest.TestCase):
@@ -684,20 +578,15 @@ class TestLists(unittest.TestCase):
         actions = decide(module(), s, event(ReopenMilestone, s, "", milestone_id="m2"))
         start = assert_has(self, actions, Send, recipient="manager", key=K.MILESTONE_START)
         self.assertEqual((start.message.text.values["milestone"], start.message.text.values["last_title"]), ("m2", "One"))
-        self.assertEqual(by_id(ms_of(actions), "m2").notified, "@reopened")
+        self.assertEqual(by_id(ms_of(actions), "m2").status, "current")
         actions = decide(module(), s, event(ReopenMilestone, s, "", milestone_id="m1"))
         self.assertEqual(find(actions, Send)[0].message.text.values["last_title"], "")
 
     def test_MS_13_a_withdrawal_only_when_a_review_was_open(self):
-        s = change_snap()
-        s.milestones[0].notified = "d1"  # told and answered (REVISE): nothing is open
+        s = change_snap()  # nothing accepted, no approval open
         s, g = TestChange().proposal(s, "1. [m1] Better \u2014 new test\n2. [m2] Second \u2014 old\n")
         actions = TestChange().approve(s, g)
         assert_none(self, actions, ToUser, key=K.NOTE_REVIEW_WITHDRAWN)
-        s = change_snap(**{})
-        s.messages["n9"] = message("n9", "manager", key=K.CHECKLIST_COMPLETE, values=CV)
-        s, g = TestChange().proposal(s, "1. [m1] Better \u2014 new test\n2. [m2] Second \u2014 old\n")
-        assert_has(self, TestChange().approve(s, g), ToUser, key=K.NOTE_REVIEW_WITHDRAWN)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,10 @@
 
 It reads the parsed `Turn.reply` (labels.parse); it never parses. Replies of the monitor and auditor, and those that
 answer HANDOVER_WRITE, are not routed. What a reply holds back (a question) is held here and dropped by gates.
+
+Pairs (docs/pairs.md): the manager writes to every worker and critic; a worker's and a critic's replies go to the
+manager only. A critic never writes to a worker. A worker's report is cut at REPORT_LIMIT characters: the manager gets the
+start and the path of the whole reply.
 """
 from __future__ import annotations
 
@@ -15,6 +19,24 @@ from .contracts import (
 
 NAME = "routing"
 _USER_WORDS = ("user", "you")
+REPORT_LIMIT = 1500  # characters of a worker's report that reach the manager
+REVIEW_LIMIT = 4000  # of a critic's review
+
+
+def turn_file(snap: Snapshot, turn_id: str) -> str:
+    """Where the store keeps a turn's output: rounds/rNNN/tNN-agent.output.md."""
+    rnd, _, stem = turn_id.partition("-")
+    return f"{snap.run.run_dir}/rounds/{rnd}/{stem}.output.md" if stem else ""
+
+
+def cut_report(text: str, limit: int = REPORT_LIMIT) -> Tuple[str, bool]:
+    """The start of a long report, cut at a line or word break; True when something was left out."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text, False
+    head = text[:limit]
+    cut = max(head.rfind("\n"), head.rfind(" "))
+    return head[:cut if cut > limit // 2 else limit].rstrip(), True
 
 
 def _norm(s: str) -> str:
@@ -39,18 +61,21 @@ def resolve(snap: Snapshot, sender: str, to: str) -> Tuple[Optional[str], Option
     if want in _USER_WORDS:
         return (USER, None) if role == Role.MANAGER else (None, Problem.NO_RECIPIENT)
     found = next((a for a in snap.agents.values() if want in (_norm(a.id), _norm(a.display))), None)
-    if found is None and want in ("critic", "manager"):
-        found = snap.critic if want == "critic" else snap.manager
+    critics = [c for c in snap.by_role(Role.CRITIC) if c.is_open]
+    if found is None and want == "manager":
+        found = snap.manager
+    if found is None and want == "critic":
+        found = critics[0] if len(critics) == 1 else None
     if found is None and want == "worker":
         found = snap.workers[0] if len(snap.workers) == 1 else None
     if found is None:
         return None, None
     if found.id == sender or found.role in (Role.MONITOR, Role.AUDITOR):
         return None, Problem.NO_RECIPIENT
-    if found.role == Role.WORKER:
-        return (found.id, None) if found.is_open else (None, None)
-    if role == Role.CRITIC:  # the critic is never given a manager address
+    if role != Role.MANAGER:  # workers and critics answer the manager only, in plain text
         return None, Problem.NO_RECIPIENT
+    if found.role in (Role.WORKER, Role.CRITIC):
+        return (found.id, None) if found.is_open else (None, None)
     return found.id, None
 
 
@@ -93,7 +118,10 @@ def _reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
             or agent.role not in (Role.MANAGER, Role.CRITIC, Role.WORKER) or TextKey.HANDOVER_WRITE in turn.keys):
         return []
     out = _Out(ev)
-    if agent.role == Role.WORKER:
+    if agent.role == Role.CRITIC and not snap.drafting(agent.id) and not set(turn.triggers) == {Trigger.USER_CHAT}:
+        _worker(snap, out, agent, turn)  # a critic reports to the manager as a worker does
+        _broken(snap, out, agent, turn, list(turn.reply.broken))
+    elif agent.role == Role.WORKER:
         _worker(snap, out, agent, turn)
     else:
         _upper(snap, out, agent, turn)
@@ -101,20 +129,28 @@ def _reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
 
 
 def _worker(snap: Snapshot, out: _Out, agent: Agent, turn) -> None:
-    """LAB-2, LAB-6, WRK-4, JOB-3, WRK-8: the whole reply, to the critic unless only the user's chat started it."""
-    text, critic = turn.reply.text, snap.critic
+    """LAB-2, LAB-6, WRK-4, JOB-3, WRK-8: to the manager unless only the user's chat started it. A long report reaches
+    it cut, with the path of the whole reply; a reply while a job runs is only recorded (the worker is woken when the job
+    ends and reports then)."""
+    text, manager = turn.reply.text, snap.manager
     if set(turn.triggers) == {Trigger.USER_CHAT}:
         m = out.message(agent.id, USER, text, trigger=Trigger.WORKER, turn=turn.id)
         out.add(ToUser, m)
-    elif critic is not None:
+    elif manager is not None:
         if turn.ending == Ending.INTERMEDIATE:
             key, values = TextKey.WORKER_INTERMEDIATE, {"worker": agent.id,
                                                        "jobs": [j.label or j.id for j in snap.open_jobs(agent.id)]}
         else:
             key, values = TextKey.WORKER_FINAL, {"worker": agent.id}
-        m = out.add(Send, out.message(agent.id, critic.id, text, key, values, Trigger.WORKER, turn=turn.id))
+        if agent.role == Role.CRITIC:
+            key, values = TextKey.CRITIC_REPORT, {"critic": agent.id}
+        short, cut = cut_report(text, REVIEW_LIMIT if agent.role == Role.CRITIC else REPORT_LIMIT)
+        values = {**values, "full": turn_file(snap, turn.id) if cut else ""}
+        m = out.add(Send, out.message(agent.id, manager.id, short, key, values, Trigger(agent.role.value), turn=turn.id))
         if not agent.is_open:  # recorded, never routed (WRK-4, WRK-5)
             out.actions.append(Drop(m.id, DropReason.WORKER_CLOSED))
+        elif turn.ending == Ending.INTERMEDIATE:  # shown on the dashboard only
+            out.actions.append(Drop(m.id, DropReason.SILENT))
 
 
 def _upper(snap: Snapshot, out: _Out, agent: Agent, turn) -> None:
@@ -135,8 +171,6 @@ def _upper(snap: Snapshot, out: _Out, agent: Agent, turn) -> None:
             out.add(ToUser, out.message(me, USER, om.body, trigger=trigger, turn=turn.id))
         else:
             sent.append(out.add(Send, out.message(me, to, om.body, trigger=trigger, turn=turn.id)))
-            if snap.agents[to].role == Role.WORKER and agent.role == Role.MANAGER and not drafting:  # MSG-9
-                sent.append(_notice(out, snap, to, om.body))
     if held_by_question:  # GATE-2: nothing of this reply goes to the critic or workers
         out.actions += [Hold(m.id, HoldReason.QUESTION) for m in sent]
     if agent.role == Role.CRITIC and not drafting:
@@ -154,11 +188,6 @@ def _upper(snap: Snapshot, out: _Out, agent: Agent, turn) -> None:
         _broken(snap, out, agent, turn, broken)
 
 
-def _notice(out: _Out, snap: Snapshot, worker: str, body: str) -> Message:
-    return out.add(Tell, out.message(ORCH_ID, snap.critic.id if snap.critic else "", body, TextKey.DIRECT_MESSAGE_NOTICE, {"worker": worker},
-                                     needs_answer=False))
-
-
 ORCH_ID = "orch"
 
 
@@ -171,8 +200,6 @@ def _reject(snap: Snapshot, out: _Out, agent: Agent, to: str, body: str, trigger
     rejected = Message(new_id(NAME, out.event, out.n), agent.id, to, body, trigger=trigger, turn=turn_id)
     out.n += 1
     out.actions.append(Reject(message=note, rejected=rejected))
-    if not available and agent.role == Role.CRITIC and snap.manager:
-        out.add(Send, out.message(ORCH_ID, snap.manager.id, "", TextKey.NO_WORKERS))
 
 
 def _broken(snap: Snapshot, out: _Out, agent: Agent, turn, broken: List[BrokenLabel]) -> None:
@@ -213,15 +240,8 @@ def _chat(snap: Snapshot, cmd: Chat) -> List[Action]:
     if a.role in (Role.AUDITOR, Role.MONITOR):
         return _refuse(cmd, Refusal.WRONG_ROLE)
     out = _Out(cmd)
-    if isinstance(cmd, CriticTell):
-        critic = snap.critic
-        if not critic or a.role != Role.WORKER:
-            return _refuse(cmd, Refusal.WRONG_ROLE)
-        if not critic.is_open or snap.drafting(critic.id):
-            return _refuse(cmd, Refusal.NOT_POSSIBLE)
-        m = out.message(critic.id, a.id, cmd.text.strip(), trigger=Trigger.CRITIC)
-        m.via_cli = True
-        out.add(Send, m)
+    if isinstance(cmd, CriticTell):  # a critic never writes to a worker (docs/pairs.md)
+        return _refuse(cmd, Refusal.WRONG_ROLE)
     else:
         m = out.add(Send, out.message(USER, a.id, cmd.text.strip(), trigger=Trigger.USER_CHAT))
     out.actions.append(CommandReply(cmd.id, data={} if isinstance(cmd, CriticTell) else {"message_id": m.id}))

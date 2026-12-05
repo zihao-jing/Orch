@@ -106,8 +106,8 @@
 
   const LEVELS = {
     you: ["You ↔ Manager", "Messages to or from you, and between Orch and the manager."],
-    critic: ["Manager ↔ Critic", "Messages between the manager and critic, and Orch messages to the critic."],
-    workers: ["Critic ↔ Workers", "Messages involving workers, including instructions from Orch."],
+    critic: ["Manager ↔ Critics", "Review requests from the manager and the critics' verdicts."],
+    workers: ["Manager ↔ Workers", "Tasks from the manager and the workers' reports, including Orch's messages to workers."],
     monitor: ["Monitor", "Messages to or from the monitor."],
   };
   const MESSAGE_PAGE = 30;
@@ -204,8 +204,30 @@
   }
 
   // one line about an agent beyond its status
+  // each worker has its own critic (docs/pairs.md): `critic-<worker>`, else the config's critics in registry order
+  function pairOf(a, agents) {
+    const list = Object.values(agents || {});
+    const isWorker = id => (agents[id] || {}).role === "worker";
+    const named = id => (agents["critic-" + id] || {}).role === "critic";
+    const free = list.filter(x => x.role === "worker" && !named(x.id));
+    const loose = list.filter(x => x.role === "critic" && !(x.id.startsWith("critic-") && isWorker(x.id.slice(7))));
+    if (a.role === "worker") {
+      if (named(a.id)) return "critic-" + a.id;
+      const i = free.findIndex(x => x.id === a.id);
+      return i >= 0 && i < loose.length ? loose[i].id : "";
+    }
+    if (a.role === "critic") {
+      if (a.id.startsWith("critic-") && isWorker(a.id.slice(7))) return a.id.slice(7);
+      const i = loose.findIndex(x => x.id === a.id);
+      return i >= 0 && i < free.length ? free[i].id : "";
+    }
+    return "";
+  }
+
   function agentTags(a, snap) {
     const t = [];
+    const pair = snap ? pairOf(a, snap.agents) : "";
+    if (pair) t.push(a.role === "critic" ? "reviews " + agentName(snap.agents, pair) : "reviewed by " + agentName(snap.agents, pair));
     if (a.stopped_by_user) t.push("stopped by you");
     if (a.retry) t.push("trying again" + (a.retry.until ? " at " + clock(a.retry.until) : ""));
     if (snap && snap.terminals && snap.terminals[a.id]) t.push("terminal open");
@@ -386,7 +408,7 @@
 
   const api = {
     STATUS, GATE_KIND, MS_STATUS, NOTE_KEYS, plainName, agentName, clock, stamp, ago, duration, shownOf, messageSections, messageText,
-    messageStatus, messageTone, isNotice, agentTags, switchStatus, jobStatus, workerActions, sortedMessages, mergeMessages, talkLog,
+    messageStatus, messageTone, isNotice, agentTags, pairOf, switchStatus, jobStatus, workerActions, sortedMessages, mergeMessages, talkLog,
     openGates, answeredWaiting, gateAnswer, newId, backoff, applyChoice, efforts, markdown, preview,
     progress, LEVELS, MESSAGE_PAGE, LIST_PAGE, messageLevel, latest, pageQuery, shortModel, characterSize,
     messageException, awaitsAnswer, statusHint, groupReplies,

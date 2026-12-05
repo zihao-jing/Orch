@@ -36,9 +36,9 @@ COVERAGE = {
     "JOB-3": "TextKey.WORKER_INTERMEDIATE", "JOB-4": "Trigger.JOB Turn.jobs Job.woke",
     "JOB-5": "WakeWorker.job_ids Job.fallback_sent Settings.wakeup_after JobNoticed Caps.wakes_itself",
     "JOB-6": "JobsChecked ReportJob Job.last_progress", "JOB-7": "MarkLost Job.stopped_by_user TextKey.JOB_LOST",
-    "JOB-8": "TextKey.CHECKLIST_COMPLETE",
-    "MS-1": "Checklist ChecklistStep", "MS-2": "Checklist.error Milestone.asked_to_fix TextKey.CHECKLIST_UNREADABLE",
-    "MS-3": "Checklist.steps", "MS-4": "NotifyReviewReady Milestone.notified", "MS-5": "NotifyReviewReady",
+    "JOB-8": "Checklist.complete",
+    "MS-1": "Checklist ChecklistStep", "MS-2": "Checklist.error",
+    "MS-3": "Checklist.steps", "MS-4": "Reply.decision Turn.started Milestone.started", "MS-5": "TextKey.CRITIC_REPORT",
     "MS-6": "Milestone.rubric Milestone.score Reply.decision GateKind.MILESTONE", "MS-7": "prompt",
     "MS-8": "Decision.PAUSE OpenGate TextKey.GATE_ANSWERS", "MS-9": "HoldDecision HoldReason.GATES",
     "MS-10": "ChangeMilestones TextKey.MILESTONE_CHANGE_REQUEST Turn.keys",
@@ -77,7 +77,7 @@ COVERAGE = {
     "UI-4": "AuditNotes", "UI-5": "prompt", "UI-6": "prompt",
     "PRM-1": "TextKey", "PRM-2": "prompt", "PRM-3": "Rendered", "PRM-4": "Rendered SessionRef.given Agent.open_report",
     "PRM-5": "GoldenBoard SessionRef.given SessionChange.COMPACTED", "PRM-6": "prompt", "PRM-7": "prompt",
-    "PRM-8": "TextKey.MONITOR_CHECK", "PRM-9": "TextKey.CHECKLIST_COMPLETE SessionRef.given",
+    "PRM-8": "TextKey.MONITOR_CHECK", "PRM-9": "TextKey.REM_REVIEW_DECISION TextKey.REVIEW_RUBRIC_MISSING TextKey.REVIEW_SCORE_LOW",
     "AUD-1": "prompt", "AUD-2": "Message Job Gate", "AUD-3": "AuditNotes", "AUD-4": "RunInfo.version",
 }
 

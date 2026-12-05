@@ -328,10 +328,14 @@
   const nm = id => L.agentName(agents(), id);
   const ROLE = { manager: "Manager", critic: "Critic", worker: "Worker", monitor: "Monitor" };
 
+  // the manager, then each worker with its own critic right after it (docs/pairs.md), then the monitor
   function agentList() {
-    const rank = { manager: 0, critic: 1, worker: 2, monitor: 3 };
+    const rank = { manager: 0, worker: 1, critic: 1, monitor: 3 };
+    const key = a => (a.role === "critic" ? L.pairOf(a, agents()) || "~" + a.id : a.id);
     return Object.values(agents()).filter(a => a.lifecycle !== "deleted" && a.role !== "auditor")
-      .sort((x, y) => ((rank[x.role] ?? 9) - (rank[y.role] ?? 9)) || x.id.localeCompare(y.id, undefined, { numeric: true }));
+      .sort((x, y) => ((rank[x.role] ?? 9) - (rank[y.role] ?? 9))
+        || key(x).localeCompare(key(y), undefined, { numeric: true })
+        || ((x.role === "critic") - (y.role === "critic")));
   }
   const messages = () => L.sortedMessages(S.messages);
 
@@ -541,7 +545,7 @@
         h("span", { class: "agent-fold-mark", "aria-hidden": "true" }),
         agentStatusDot(a, jobs),
         h("span", { class: "agent-name" }, name),
-        role.toLowerCase() !== name.toLowerCase().replace(/[ -]?\d+$/, "") ? h("span", { class: "agent-role" }, role) : null,
+        !name.toLowerCase().startsWith(role.toLowerCase()) ? h("span", { class: "agent-role" }, role) : null,
         h("span", { class: "agent-state", title: agentSummaryState(a) }, agentSummaryState(a), lastActivity(a)),
         a.waiting ? h("span", { class: "agent-count", title: a.waiting + " message(s) wait for " + name }, String(a.waiting)) : null);
     const tags = L.agentTags(a, S), assignment = assignmentText(a);
@@ -677,9 +681,9 @@
   // the checklist shown under the milestones: the current one's, or the one picked on a card
   let ckPick = null;
   function checklistList(ck) {
-    if (ck.error === "missing") return h("p", { class: "mute" }, "The critic has not written this checklist yet.");
-    if (ck.error) return h("p", { class: "mute" }, "The critic's checklist cannot be read.");
-    if (!(ck.steps || []).length) return h("p", { class: "mute" }, "The checklist has no steps yet.");
+    if (ck.error === "missing") return h("p", { class: "mute" }, "The manager has not written the task board yet.");
+    if (ck.error) return h("p", { class: "mute" }, "The task board cannot be read.");
+    if (!(ck.steps || []).length) return h("p", { class: "mute" }, "The task board has no tasks yet.");
     return h("ul", { class: "ck" }, ck.steps.map(step => [h("li", { class: "stepname" }, step.title),
       step.items.map(item => h("li", { class: item[0] ? "done" : "open" },
         h("span", { class: "bx", title: item[0] ? "Complete" : "To do" }, item[0] ? "✓" : "○"), h("span", {}, spanNodes(L.markdown(item[1])[0] ? L.markdown(item[1])[0].lines[0] : []))))]));
@@ -700,7 +704,7 @@
       const [d, n] = L.progress(ck);
       const pick = m => { ckPick = m.id; renderProgress(); };
       const out = [h("ol", { class: "ms" }, ms.map((m, i) => h("li", { class: "mscard ms-" + m.status + (shown && shown.id === m.id ? " picked" : ""),
-          tabindex: "0", role: "button", "aria-pressed": shown && shown.id === m.id ? "true" : "false", title: "Show this milestone's details and checklist below",
+          tabindex: "0", role: "button", "aria-pressed": shown && shown.id === m.id ? "true" : "false", title: "Show this milestone's details and task board below",
           on: { click: ev => { if (!ev.target.closest("button")) pick(m); }, keydown: ev => { if ((ev.key === "Enter" || ev.key === " ") && ev.target === ev.currentTarget) { ev.preventDefault(); pick(m); } } } },
           h("div", { class: "ms-top" }, h("span", { class: "ms-num", "aria-hidden": "true" }, m.status === "done" ? "✓" : String(i + 1)),
             h("span", { class: "ms-status" }, L.MS_STATUS[m.status] || ""),
@@ -718,7 +722,7 @@
             (shown.rubric || []).length ? [h("div", { class: "ms-sub" }, "Rubric"), h("ul", {}, shown.rubric.map(r => h("li", {}, r)))] : null));
           out.push(box);
         }
-        const box = foldBox("ck-list", ckOpen, "orch-checklist-open", "Checklist",
+        const box = foldBox("ck-list", ckOpen, "orch-checklist-open", "Task board",
           shown.title + (shown.status === "current" && n ? " · " + d + " of " + n + " done" : ""), v => { ckOpen = v; });
         if (shown.status === "current") box.append(checklistList(ck));
         else if (shown.checklist_path) {
@@ -727,7 +731,7 @@
           cached("api/checklist?milestone=" + encodeURIComponent(shown.id))
             .then(c => holder.replaceChildren(checklistList(c)))
             .catch(() => holder.replaceChildren(h("p", { class: "mute" }, "Could not load this checklist.")));
-        } else box.append(h("p", { class: "mute" }, "No checklist yet."));
+        } else box.append(h("p", { class: "mute" }, "No task board yet."));
         out.push(box);
       }
       return out;

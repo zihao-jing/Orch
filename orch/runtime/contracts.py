@@ -319,13 +319,13 @@ class IntentState(_Str):
 class TextKey(_Str):
     """Every text Orch itself writes; rendered by texts.py (H). The values each needs are in TEXT_VALUES.
     For a message with a `body`, the text wraps it: the template may place {body}; with no text the body goes alone."""
-    # worker -> critic
+    # worker -> manager (docs/pairs.md)
     WORKER_FINAL = "worker_final"  # final reply, ready for review (WRK-8)
     WORKER_INTERMEDIATE = "worker_intermediate"  # job still running, not ready for review (JOB-3)
     WORKER_TO_CRITIC = "worker_to_critic"  # no longer sent: a user chat's reply stays with the user (kept for stored data)
     WORKER_FAILED = "worker_failed"  # not as work to review (REC-3)
     # between the others
-    CRITIC_REPORT = "critic_report"  # critic's untagged text to the manager
+    CRITIC_REPORT = "critic_report"  # a critic's review, to the manager
     DIRECT_MESSAGE_NOTICE = "direct_message_notice"  # the manager's message to a worker (MSG-9); no longer the user's chat or terminal words
     # labels
     LABEL_RETURNED = "label_returned"  # LAB-5, first time
@@ -351,17 +351,14 @@ class TextKey(_Str):
     PLAN_LIST_MISSING = "plan_list_missing"
     MILESTONE_START = "milestone_start"
     SILENCE_CHECK = "silence_check"  # SIL-2, 3
-    CHECKLIST_COMPLETE = "checklist_complete"  # MS-4: review, or first answer the critic; full or short (PRM-9): H, by
-    #                                            SessionRef.given
     REVIEW_RUBRIC_MISSING = "review_rubric_missing"
     REVIEW_SCORE_LOW = "review_score_low"  # MS-6: an ACCEPT below Settings.pass_score is not accepted; the manager is asked
-    #                                        what the critic should do next
+    #                                        what to do next
     GATE_ANSWERS = "gate_answers"  # all answers in one message (GATE-4); `unsent`: what was held and not sent;
     #                                `decide_again`: MS-8, 9
     MILESTONE_CHANGE_REQUEST = "milestone_change_request"  # MS-10
     MILESTONE_CHANGE_UNREADABLE = "milestone_change_unreadable"
     # to the critic
-    CHECKLIST_UNREADABLE = "checklist_unreadable"  # MS-2
     NOBODY_WATCHES = "nobody_watches"  # REC-10, after 2 failures
     JOB_NO_PROGRESS = "job_no_progress"  # JOB-6
     JOBS_STOPPED = "jobs_stopped"  # no longer sent: the critic's reminder shows the worker's state (kept for stored data)
@@ -374,7 +371,6 @@ class TextKey(_Str):
     REM_WORKER_LINE = "rem_worker_line"  # one per worker: status, assignment, unanswered report, idle since, failed
     REM_WORKERS = "rem_workers"  # how many are available; split only independent parts (WRK-9)
     REM_JOB_UPDATE = "rem_job_update"  # critic receiving an intermediate worker report
-    REM_LABELS = "rem_labels"  # examples with the ids and <silent/>
     REM_UNWATCHED = "rem_unwatched"
     REM_GOLDEN_USE = "rem_golden_use"
     REM_GOLDEN_PATH = "rem_golden_path"  # new or compacted session, or the board changed (PRM-5)
@@ -429,11 +425,11 @@ class TextKey(_Str):
 # `why`, `reason`, `problem`, `health`, `status` are enum values, or a provider's own words (why of a failure).
 # Lists (jobs, available, gates, answers, items, milestones, ...) are lists of strings unless noted.
 TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
-    TextKey.WORKER_FINAL: ("worker",),
-    TextKey.WORKER_INTERMEDIATE: ("worker", "jobs"),
+    TextKey.WORKER_FINAL: ("worker", "full"),  # full: path of the whole reply when the body was cut
+    TextKey.WORKER_INTERMEDIATE: ("worker", "jobs", "full"),
     TextKey.WORKER_TO_CRITIC: ("worker", "question"),  # question: the user's chat message it answers
     TextKey.WORKER_FAILED: ("worker", "why", "assignment"),
-    TextKey.CRITIC_REPORT: (),
+    TextKey.CRITIC_REPORT: ("critic", "full"),
     TextKey.DIRECT_MESSAGE_NOTICE: ("worker",),
     TextKey.LABEL_RETURNED: ("label", "problem"),  # problem: a Problem value
     TextKey.LABEL_BROKEN_PASSED: ("sender", "label", "problem"),
@@ -455,7 +451,6 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     TextKey.PLAN_LIST_MISSING: (),
     TextKey.MILESTONE_START: ("milestone", "title", "text", "checklist_path", "last_title", "approved_plan"),
     TextKey.SILENCE_CHECK: (),
-    TextKey.CHECKLIST_COMPLETE: ("milestone", "text", "rubric_path", "jobs"),
     TextKey.REVIEW_RUBRIC_MISSING: ("milestone",),
     TextKey.REVIEW_SCORE_LOW: ("milestone", "score", "pass_score"),
     TextKey.GATE_ANSWERS: ("answers", "unsent", "decide_again"),  # answers: [{kind, question, answer, approve}]
@@ -463,7 +458,6 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     #                                      [{to, body}]; decide_again: milestone title or ""
     TextKey.MILESTONE_CHANGE_REQUEST: ("milestones",),  # [{id, title, text, status}]
     TextKey.MILESTONE_CHANGE_UNREADABLE: ("problem",),
-    TextKey.CHECKLIST_UNREADABLE: ("path", "problem"),
     TextKey.NOBODY_WATCHES: ("worker",),
     TextKey.JOB_NO_PROGRESS: ("worker", "job", "minutes"),
     TextKey.JOBS_STOPPED: ("worker", "jobs"),
@@ -471,9 +465,9 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     TextKey.MONITOR_REPORT: ("worker", "health", "minutes"),
     TextKey.DISCUSSION_APPLY: ("request", "milestone_change"),  # request: the user's own words with Apply, or "";
     #   milestone_change: True when the discussion wanted one, so a reply after a later question is still read as a change
-    TextKey.REM_WORKER_LINE: ("worker", "status", "assignment", "open_report", "idle_since", "jobs"),
+    TextKey.REM_WORKER_LINE: ("worker", "status", "assignment", "open_report", "idle_since", "jobs", "pair"),
+    #   pair: {id, status, open_report} of the worker's own critic, or {}
     TextKey.REM_WORKERS: ("workers",),
-    TextKey.REM_LABELS: ("workers",),
     TextKey.REM_JOB_UPDATE: ("worker",),
     TextKey.REM_UNWATCHED: ("workers",),
     TextKey.REM_GOLDEN_USE: (),
@@ -863,7 +857,6 @@ class Reply:
     untagged: str = ""  # outside labels
     messages: List[OutMessage] = field(default_factory=list)
     silent: bool = False
-    done: bool = False  # critic only: <done/>, the milestone is finished in its view
     questions: List[Question] = field(default_factory=list)
     pauses: List[str] = field(default_factory=list)
     decision: Optional[Decision] = None
@@ -969,9 +962,6 @@ class Milestone:
     checklist_path: str = ""
     accepted: bool = False  # the manager accepted it; the approval gate may still be open
     summary: str = ""  # the manager's <summary> at its review
-    notified: str = ""  # the done turn (or REOPENED) the manager was last told about (MS-4)
-    done_turn: str = ""  # id of the critic's last turn that ended with <done/> for this milestone (MS-4)
-    asked_to_fix: str = ""  # checklist digest (or error) the critic was asked to fix (MS-2)
     held_decision: Optional[Decision] = None  # [gates] MS-9: waits for the answers, then the manager decides again
     refreshed: List[str] = field(default_factory=list)  # agents whose session start was handled for this milestone
     started: float = 0.0
@@ -1067,6 +1057,12 @@ class RunInfo:
     version: str = ""  # Orch's version
 
 
+def _paired_name(snap: "Snapshot", critic: str) -> bool:
+    """`critic-<worker>` for a worker that exists."""
+    w = snap.agents.get(critic[len("critic-"):]) if critic.startswith("critic-") else None
+    return w is not None and w.role == Role.WORKER
+
+
 @dataclass
 class Snapshot:
     """The state of a run as the store saves it and the modules see it. Never changed in place."""
@@ -1103,7 +1099,22 @@ class Snapshot:
 
     @property
     def critic(self) -> Optional[Agent]:
+        """The first critic. Each worker has its own (critic_of); kept for old data and simple runs."""
         return next(iter(self.by_role(Role.CRITIC)), None)
+
+    def critic_of(self, worker: str) -> Optional[Agent]:
+        """A worker's own critic (docs/pairs.md): `critic-<worker>` if there is one; else the config's critics without
+        such a name, paired in registry order with the workers that have none."""
+        named = self.agents.get(f"critic-{worker}")
+        if named is not None and named.role == Role.CRITIC:
+            return named
+        loose = [c for c in self.by_role(Role.CRITIC) if not _paired_name(self, c.id)]
+        free = [w.id for w in self.by_role(Role.WORKER) if f"critic-{w.id}" not in self.agents]
+        return loose[free.index(worker)] if worker in free and free.index(worker) < len(loose) else None
+
+    def worker_of(self, critic: str) -> Optional[Agent]:
+        """The worker a critic reviews."""
+        return next((w for w in self.by_role(Role.WORKER) if (c := self.critic_of(w.id)) and c.id == critic), None)
 
     @property
     def workers(self) -> List[Agent]:
@@ -1651,14 +1662,6 @@ class AskManagerToCheck(Send):
 
 
 @dataclass(frozen=True)
-class NotifyReviewReady(Send):
-    """MS-4. Store: the milestone's `notified` = digest."""
-    emitters: ClassVar[Tuple[str, ...]] = ("milestones",)
-    milestone_id: str = ""
-    digest: str = ""
-
-
-@dataclass(frozen=True)
 class Hold(Action):
     """Store: adds a message hold."""
     emitters: ClassVar[Tuple[str, ...]] = ("routing", "gates", "discussion")
@@ -1890,8 +1893,8 @@ class SetWatch(Action):
 
 @dataclass(frozen=True)
 class SetMilestones(Action):
-    """Store: the whole list (also rubric, score, accepted, refreshed, ...), except held_decision, and `notified` of a
-    milestone with a NotifyReviewReady of the same event: those stay as stored. Ids never disappear (MS-12)."""
+    """Store: the whole list (also rubric, score, accepted, refreshed, ...), except held_decision, which stays as
+    stored. Ids never disappear (MS-12)."""
     emitters: ClassVar[Tuple[str, ...]] = ("milestones",)
     milestones: Tuple[Milestone, ...] = ()
 

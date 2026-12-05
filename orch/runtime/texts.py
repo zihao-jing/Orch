@@ -87,8 +87,8 @@ class _Text:
             return "you" if self.role is None else "me"
         if a is None:
             return agent_id
-        if self.role == Role.CRITIC:
-            return agent_id
+        if self.role in (Role.CRITIC, Role.MANAGER) and a.role in (Role.WORKER, Role.CRITIC):
+            return agent_id  # the manager addresses workers and critics by id (docs/pairs.md)
         if a.display and a.display != agent_id:
             return a.display
         return agent_id if a.role == Role.WORKER else f"the {a.role.value}"
@@ -102,7 +102,8 @@ class _Text:
             self.body_used = True
             return self.body
         if name == "critic":
-            return self.critic
+            v = self.get("critic")
+            return self.name(str(v)) if v not in (None, "") and not isinstance(v, (dict, list)) else self.critic
         v = self.get(name)
         if name in AGENT_VALUES:
             return self.name(str(v or ""))
@@ -158,19 +159,23 @@ def _when(t: Any) -> str:
 # ------------------------------------------------------------------------------------- texts that need more than values
 
 
+def _cut(t: _Text) -> str:
+    """Where the whole reply is, when the report was cut."""
+    return t.fill(" (cut; the whole reply is in `{full}`)") if t.get("full") else ""
+
+
 def _worker_final(t: _Text) -> str:
-    full = t.seen.get("review") != "1"
-    if full:
-        t.given["review"] = "1"
-    return t.fill("From {worker}, finished and ready for review:\n\n{body}") + (t.fill(
-        "\n\nReview it, bring your checklist up to date, and either write to {worker} what comes next or leave it idle.")
-        if full else "")
+    return t.fill("From {worker}") + _cut(t) + t.fill(":\n\n{body}")
+
+
+def _critic_report(t: _Text) -> str:
+    return "Review from " + t.value("critic") + _cut(t) + t.fill(":\n\n{body}")
 
 
 def _worker_failed(t: _Text) -> str:
     last = t.fill(" Its last assignment: {assignment}.") if t.get("assignment") else ""
-    return t.fill("{worker} has failed and does not work any more ({why}). This is not work to review.") + last + t.fill(
-        " You may give the work to another worker, after checking what {worker} left behind.")
+    return t.fill("{worker} has failed and does not work any more ({why}).") + last + t.fill(
+        " You may give the work to another pair, after checking what {worker} left behind.")
 
 
 def _broken_passed(t: _Text) -> str:
@@ -185,9 +190,7 @@ def _board(t: _Text) -> str:
 
 
 def _example(t: _Text) -> str:
-    """A whole label for the reader to copy: to the critic for the manager, to a worker for the critic."""
-    if t.role == Role.MANAGER:
-        return '<message to="critic">…</message>'
+    """A whole label for the reader to copy."""
     w = next((a.id for a in t.snap.by_role(Role.WORKER)), "worker-1")
     return f'<message to="{w}">…</message>'
 
@@ -257,7 +260,7 @@ def _handover_request(t: _Text, read: str, extra: str = "") -> str:
 
 
 def _handover_critic(t: _Text) -> str:
-    return _handover_request(t, "your checklist, the files, the previous worker's latest report",
+    return _handover_request(t, "your task board, the files, its latest report",
                              "Its assignment: {assignment}. " if t.get("assignment") else "")
 
 
@@ -270,20 +273,10 @@ def _manager_takeover(t: _Text) -> str:
 def _milestone_start(t: _Text) -> str:
     last = t.fill("“{last_title}” is done. ") if t.get("last_title") else "I approved the plan. " \
         if t.get("approved_plan") else ""
-    return last + t.fill(
-        "The milestone “{title}” starts now.\n\n{text}\n\n"
-        "Set the rubric for yourself (it is never shown to {critic}) and write {critic} its instruction. Orch tells "
-        "{critic} where its checklist is (`{checklist_path}`).")
-
-
-def _checklist_complete(t: _Text) -> str:
-    """MS-4: the critic says the milestone is done; its rubric is in the file the message names."""
-    body = t.fill("{critic} says the milestone is done. Review it now against the milestone and your rubric "
-                  "(`{rubric_path}`): look at the work, score each criterion, then give the score and your decision. "
-                  "If the work is not ready, write to {critic} what is missing instead.")
-    if t.get("text"):
-        body += "\n\n" + t.fill("Done when: {text}")
-    return body + t.jobs("\n\nStill running: ", ".")
+    board = t.fill(" in your task board `{checklist_path}`") if t.get("checklist_path") else ""
+    return last + t.fill("The milestone “{title}” starts now.\n\n{text}\n\n") + (
+        "Split it into tasks, one per worker, and write each task's rubric" + board + ". Ask me to confirm the rubrics "
+        "before you hand out the work.")
 
 
 def _gate_answers(t: _Text) -> str:
@@ -375,14 +368,12 @@ def _worker_line(t: _Text) -> str:
         status += f" for {duration(t.snap.now - float(t.get('idle_since')))}"
     work = f"assigned: {t.value('assignment')}" if t.get("assignment") else "nothing assigned yet"
     report = "; you have not written to it since its last report" if t.get("open_report") else ""
-    return f"{t.get('worker')}: {status}; {work}{report}"
-
-
-def _labels(t: _Text) -> str:
-    ids = list(t.get("workers") or [])
-    to = " or ".join(f'<message to="{i}">…</message>' for i in ids)
-    return (f"To a worker: {to}. " if ids else "") + ("Use <silent/> while this round’s work is unfinished unless you need me to make a decision or change an instruction. "
-                                                      "Plain text reaches me; add <done/> when the work I asked for is finished and checked.")
+    c = t.get("pair") or {}
+    pair = ""
+    if c:
+        pair = f" | {c.get('id')}: {_phrase('status', c.get('status'))}" + (
+            "; its review is unanswered" if c.get("open_report") else "")
+    return f"{t.get('worker')}: {status}; {work}{report}{pair}"
 
 
 def _workers(t: _Text) -> str:
@@ -409,7 +400,8 @@ def _gate(t: _Text, g: Any) -> str:
 
 
 def _golden_use(t: _Text) -> str:
-    return "Write the golden board's rules that matter for the current task into your instruction to the critic."
+    return ("Turn the golden board's rules that matter for a task into criteria of its rubric; workers and critics "
+            "never see the board.")
 
 
 def _force(t: _Text) -> str:
@@ -427,16 +419,15 @@ def _ask_terminal(t: _Text) -> str:
 # ----------------------------------------------------------------------------------------------------- all the texts
 
 TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
-    # to the critic
+    # to the manager, from a pair (docs/pairs.md)
     K.WORKER_FINAL: _worker_final,
     K.WORKER_INTERMEDIATE: lambda t: t.fill("Job still running: {worker}'s " + ("jobs are" if _many(t) else "job is")
-                                            + " still running ({jobs}), so this is not ready for review. Its message:"
-                                            "\n\n{body}"),
+                                            + " still running ({jobs}), so this is not ready for review. Its message")
+                                     + _cut(t) + t.fill(":\n\n{body}"),
     K.WORKER_TO_CRITIC: lambda t: t.fill("I asked {worker}: “{question}” It answered:\n\n{body}" if str(
         t.get("question") or "").strip() else "From {worker}, to me:\n\n{body}"),
     K.WORKER_FAILED: _worker_failed,
     K.DIRECT_MESSAGE_NOTICE: "I wrote to {worker} directly:\n\n{body}\n\nNo answer needed; go by it.",
-    K.CHECKLIST_UNREADABLE: "I cannot read your checklist `{path}` ({problem}). Please put it in order.",
     K.NOBODY_WATCHES: lambda t: t.fill("The progress checks on {worker} keep failing, so nobody watches its runs. Look "
                                        "yourself when one takes longer than ")
                       + f"{round(t.snap.settings.frozen_after / 60)} minutes.",
@@ -450,7 +441,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
                       + _example(t) + "; the rest was passed on.",
     K.LABEL_BROKEN_PASSED: _broken_passed,
     K.UNKNOWN_WORKER: _unknown_worker,
-    K.NO_WORKERS: "{critic} has no worker to give work to, and only I can add one. Ask me.",
+    K.NO_WORKERS: "There is no open worker to give work to, and only I can add one. Ask me.",
     # to the agent itself
     K.JOB_WAKEUP: _job_wakeup,
     K.JOB_LOST: _job_lost,
@@ -465,11 +456,11 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
                       "starts with: what was asked and decided, where things stand (files, running jobs), what comes next "
                       "and what to watch out for. Reply with that text only, and start nothing new.",
     K.HANDOVER_REQUEST_CRITIC: _handover_critic,
-    K.HANDOVER_REQUEST_MANAGER: lambda t: _handover_request(t, "the critic's checklist, the files, its latest report"),
+    K.HANDOVER_REQUEST_MANAGER: lambda t: _handover_request(t, "your task board, the files, its latest report"),
     K.HANDOVER_INSTRUCTION: "{body}",
     K.MANAGER_TAKEOVER: _manager_takeover,
     # to the manager
-    K.CRITIC_REPORT: "From {critic}:\n\n{body}",
+    K.CRITIC_REPORT: _critic_report,
     K.PLAN_REQUEST: "My goal:\n\n{goal}\n\nPlease split it into milestones, as a numbered list with one milestone per "
                     "line: “1. Short title — what has to be true when it is done”. Add a <summary> of what the plan "
                     "covers. If I ask for changes, send the whole "
@@ -477,13 +468,12 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.PLAN_LIST_MISSING: "I found no list of milestones in your reply. Please send it as a numbered list, one milestone "
                          "per line: “1. Short title — what has to be true when it is done”.",
     K.MILESTONE_START: _milestone_start,
-    K.SILENCE_CHECK: "Nothing is going on: nobody works, no job runs and no message waits. Find out why, from the critic's "
-                     "checklist, its last message, the files and the state of the agents and their jobs, and write "
-                     "{critic} what to do so that the work goes on. Ask me only if it really needs me.",
-    K.CHECKLIST_COMPLETE: _checklist_complete,
+    K.SILENCE_CHECK: "Nothing is going on: nobody works, no job runs and no message waits. Find out why, from your task "
+                     "board, the last reports, the files and the state of the agents and their jobs, and write the "
+                     "workers or critics what to do so that the work goes on. Ask me only if it really needs me.",
     K.REVIEW_RUBRIC_MISSING: "This milestone has no rubric yet. Set one first, then score against it and decide.",
     K.REVIEW_SCORE_LOW: "Your score of {score} out of 5 is below the pass score of {pass_score}, so the milestone is not "
-                        "accepted. Write {critic} what to fix.",
+                        "accepted. Write the workers what to fix.",
     K.GATE_ANSWERS: _gate_answers,
     K.MILESTONE_CHANGE_REQUEST: _milestone_change,
     K.MILESTONE_CHANGE_UNREADABLE: "I could not read the new list of milestones ({problem}). Please send the whole list "
@@ -494,7 +484,6 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     # reminder lines
     K.REM_WORKER_LINE: _worker_line,
     K.REM_WORKERS: _workers,
-    K.REM_LABELS: _labels,
     K.REM_JOB_UPDATE: "Reply to {worker} only if it needs an answer or a change of direction.",
     K.REM_UNWATCHED: lambda t: t.fill("Nobody watches the runs of {workers}; look yourself when one takes longer than ")
                      + f"{round(t.snap.settings.frozen_after / 60)} minutes.",
@@ -508,8 +497,8 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.REM_MANAGER_PAUSE: "If work must wait for me, use <pause>what I need to do</pause>.",
     K.REM_REVIEW_DECISION: "End the review with one decision: <decision>ACCEPT</decision>, "
                            "<decision>REVISE</decision>, or <decision>PAUSE</decision>.",
-    K.REM_MESSAGE_CRITIC: 'Only <message to="critic">…</message> reaches {critic}; write it as its user, about the work '
-                          "alone.",
+    K.REM_MESSAGE_CRITIC: lambda t: "Only " + _example(t) + " reaches a worker or a critic; write it as its lead, about "
+                                                           "its task alone.",
     K.REM_OPEN_GATES: lambda t: "Still waiting for me: " + "; ".join(f"“{_gate(t, g)}”" for g in t.get("gates") or [])
                                 + ". Don't ask again.",
     K.REM_DISCUSSION: "We are in a discussion: write only to me. A message to others is not sent; when I apply the "
@@ -517,16 +506,14 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.REM_DISCUSSION_OVER: "Discussion ended. Messages allowed.",
     K.REM_NIGHT: "It is night mode and I am away: decide everything yourself and keep the work moving. Write each question "
                  "anyway, with your choice and why; I look at it later. A question then holds nothing back: write to "
-                 "{critic} in the same reply. Pause only if nothing at all can go on without me.",
+                 "the workers in the same reply. Pause only if nothing at all can go on without me.",
     K.REM_NIGHT_OVER: "Night mode is over; questions wait for me again.",
-    K.REM_CHECKLIST: lambda t: t.fill("{critic}'s checklist is `{path}`." if t.role == Role.MANAGER
-                                      else "Keep your steps and checklist in `{path}`."),
+    K.REM_CHECKLIST: "Your task board, with each task's rubric, is `{path}`.",
     K.REM_ASK_AND_END: "If you need an answer to go on, ask me concisely in plain text and end your turn.",
     K.REM_DEPENDENT_WORK: "Assign dependent work only when its inputs are ready.",
     K.REM_CRITIC_SILENT: "Use <silent/> while this round’s work is unfinished unless you need me to make a decision or change an instruction. Place it outside worker messages: </message> <silent/>.",
-    K.REM_CRITIC_BOUNDARY: 'Write directly to each worker as its lead, without headings such as "Instructions". '
-                           "Give decisions as your own: state what to do and what changed, without mentioning me, "
-                           "our conversation, who approved the work, or other workers.",
+    K.REM_CRITIC_BOUNDARY: "Never pass a worker's report to a critic: name the rubric and the files to check. Give "
+                           "decisions as your own, without mentioning me, our conversation or the other agents.",
     K.REM_WRITING: lambda t: "\n".join(t.fill(str(x)) for x in t.get("rules") or []),
     # gates Orch opens, for the user
     K.GATE_PLAN: lambda t: "The plan is ready for your approval.\n\n" + _bullets(t.get("milestones")),
@@ -545,7 +532,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
                        "itself when one works.",
     K.GATE_AGENT_FAILED: "{agent} has failed: {why}.",
     K.GATE_HANDOVER: "{agent} needs a handover for its new conversation, but {by} does not answer. Choose working models, "
-                     "starting with the manager, then the critic, then the workers.",
+                     "starting with the manager, then the workers and their critics.",
     # answers to a command, for the user
     K.ASK_JOBS_CLOSE: lambda t: t.fill("{worker} has " + ("running jobs ({jobs}). Let them" if _many(t) else
                                                       "a running job ({jobs}). Let it")
@@ -575,7 +562,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
 
 def _compose(t: _Text) -> str:
     """The text with the body in its place (after it, if the text has none)."""
-    text = TEXTS[t.key]
+    text = TEXTS.get(t.key, "")  # a key from an old run that Orch no longer has: only the body
     out = (text(t) if callable(text) else t.fill(text)).strip()
     if t.body and not t.body_used:
         out += "\n\n" + t.body
@@ -656,11 +643,11 @@ def _relative(snap: Snapshot, path: str) -> str:
 
 
 def _checklist_place(snap: Snapshot) -> str:
-    """Where the critic's checklist is: one file per milestone, named by its position."""
+    """Where the manager's task board is: one file per milestone, named by its position."""
     path = snap.checklist.path or (snap.milestone.checklist_path if snap.milestone else "")
     if path:
-        return f"`{_relative(snap, path)}` (a new file for each new instruction of mine; I tell you when it changes)"
-    return "a Markdown file I name in my first message"
+        return f"`{_relative(snap, path)}` (a new file for each milestone; I tell you when it changes)"
+    return "a Markdown file I name when a milestone starts"
 
 
 def _prompt(name: str, values: Dict[str, str]) -> str:
