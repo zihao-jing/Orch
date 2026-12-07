@@ -37,11 +37,11 @@ from ..report import cost_basis, endpoint_host
 from .models import same_model
 from .contracts import (
     CONTRACT_VERSION, USER, Action, AddWorker, AdvanceSwitch, Agent, AgentEvent, AskManagerToCheck,
-    Assignment, Checklist, Clock, CloseGate, CloseTerminal, CommandReply, CountRound, Discarded,
-    DiscussionPhase, Drop, DropReason, Ending, Event, FailAgent, Gate, GateKind, GoldenBoard, Hold, HoldAgent, HoldDecision, Intent,
+    Assignment, CheckSwitchSession, Checklist, Clock, CloseGate, CloseTerminal, CommandReply, CountRound, Discarded,
+    DiscussionPhase, Drop, DropReason, Ending, Event, FailAgent, Gate, GateKind, GoldenBoard, Hold, HoldAgent, HoldDecision, HoldReason, Intent,
     IntentState, Job, JobEnded, JobNoticed, JobsChecked, JobStarted, JobState, MarkFailed, MarkLost, Message,
-    MessageStatus, Milestone, ModelReported, OpenGate, OpenTerminal, ProcessExited, ProcRef,
-    Received, RecordDecision, RefreshSession, Reject, Release, ReleaseAgent, Reply, ReportJob, Resend, ResetSilence,
+    MessageStatus, Milestone, ModelChange, ModelReported, OpenGate, OpenTerminal, ProcessExited, ProcRef,
+    QueueModel, Received, RecordDecision, RouteChanged, SwitchSessionChecked, CompactWorkerSession, RefreshSession, Reject, Release, ReleaseAgent, Reply, ReportJob, Resend, ResetSilence,
     RestartSession, Retry, Role, SaveChoice, Send, SendFailed, SessionChange, SessionChanged, SessionRef,
     SetDiscussion, SetFinished, SetLifecycle, SetMilestones, SetWatch, Lifecycle, SmokeTest, Snapshot,
     StartAgents, StartSwitch, StopAgents, StopJob, SwitchReason, SwitchStep, Tell, Text, TextKey, Tick, ToolEnd,
@@ -55,7 +55,7 @@ PASSING = (Text, ToolStart, ToolEnd, Tick)  # progress may repeat and is not sav
 OPENING = (SwitchStep.OPENING, SwitchStep.CONFIRMING)
 # the actions with an "Engine:" line (a Send to the user has none)
 ENGINE_ACTIONS = (Send, Release, Resend, ReleaseAgent, RecordDecision, StartSwitch, AdvanceSwitch, RestartSession,
-                  RefreshSession, SmokeTest, SaveChoice, FailAgent, AddWorker, SetLifecycle, StopJob,
+                  CompactWorkerSession, RefreshSession, SmokeTest, CheckSwitchSession, SaveChoice, FailAgent, AddWorker, SetLifecycle, StopJob,
                   OpenTerminal, CloseTerminal, CommandReply)
 # what whoever creates a message fixes; the store raises if a known id comes with another content
 FIXED = ("sender", "recipient", "body", "text", "needs_answer", "trigger", "turn", "gates", "continues", "when_idle", "via_cli")
@@ -88,7 +88,7 @@ class State:
 def _clean(x: Any) -> Any:
     """Stored form without keys in the error texts."""
     if isinstance(x, dict):
-        return {k: redact(v) if k in ("error", "detail", "why", "reason") and isinstance(v, str) else _clean(v)
+        return {k: redact(v) if k in ("error", "detail", "why", "reason", "trigger_error") and isinstance(v, str) else _clean(v)
                 for k, v in x.items()}
     return [_clean(v) for v in x] if isinstance(x, list) else x
 
@@ -269,6 +269,9 @@ class _Change:
             self._doubtful(m)
 
     def _on_SendFailed(self, ev: SendFailed, a: Optional[Agent], at: float) -> None:
+        if ev.dead_stream and a and a.proc and a.proc.stream == ev.dead_stream:
+            a.proc = None
+            self._doubt(a.id)
         m = self.message(ev.message_id)
         if m and m.status == MessageStatus.WAITING:
             m.error, m.sent_at, m.checked_at = ev.detail or str(ev.error), 0.0, 0.0
@@ -296,7 +299,7 @@ class _Change:
         for i in first + [m.id for m in mine if m.taken_at and not m.reply_turn]:
             if i not in t.started_by:
                 self._enter(t, i, t.started_by, a, at)
-        if a.retry and a.retry.turn:
+        if a.retry and a.retry.turn and (not a.retry.repair_stage or a.retry.repair_message in t.started_by + t.joined):
             self._carry(t, a.retry.turn)
         if a.caps.wakes_itself:
             self._learn(t, [j.id for j in self.s.jobs.values()
@@ -312,6 +315,7 @@ class _Change:
         ref = self._session(a)
         if ref:
             ref.last_used = at
+            ref.compacted_at = 0.0
         self._file(t, a)
         return t
 
@@ -347,8 +351,16 @@ class _Change:
         if ok:
             t.reply = self.store.parse(ev.text, a.role)
             self._answered(t, at)
-            a.retry, a.failed_why, a.frozen_restart = None, "", 0.0
-            if ref and (not ev.session_id or not ref.session_id or ref.session_id == ev.session_id):
+            repair = a.retry
+            ids = t.started_by + t.joined
+            recovered = repair and repair.turn and (repair.turn == t.id or any(
+                self.s.messages[i].continues == repair.turn for i in ids if i in self.s.messages))
+            confirms = (not a.switch or a.switch.step != SwitchStep.CONFIRMING
+                        or not a.switch.first_message or a.switch.first_message in ids)
+            if confirms and (not repair or not repair.repair_stage or repair.repair_message in ids
+                             or repair.repair_stage in ("probe", "verified") and recovered):
+                a.retry, a.failed_why, a.frozen_restart = None, "", 0.0
+            if confirms and ref and (not ev.session_id or not ref.session_id or ref.session_id == ev.session_id):
                 ref.session_id = ref.session_id or ev.session_id
                 ref.confirmed = True
         if ref:
@@ -365,6 +377,7 @@ class _Change:
             ref = next((r for r in refs if ev.session_id and r.session_id == ev.session_id), self._session(a))
             if ref:
                 ref.given = {}
+                ref.compacted_at = at
             return
         if ev.change not in (SessionChange.NEW, SessionChange.RESUMED):
             return
@@ -383,6 +396,17 @@ class _Change:
             sw.new = ref
         else:
             a.sessions[key], a.session_key = ref, key
+
+    def _on_RouteChanged(self, ev: RouteChanged, a: Agent, at: float) -> None:
+        a.route_digest = ev.digest
+
+    def _on_SwitchSessionChecked(self, ev: SwitchSessionChecked, a: Agent, at: float) -> None:
+        sw = a.switch
+        if (sw and sw.new and sw.created == ev.switch_created and sw.first_message == ev.first_message
+                and sw.new.session_id == ev.session_id and ev.model and same_model(sw.target, ev.model)):
+            a.actual_model = ev.model
+            if ev.answered:
+                sw.new.confirmed = True
 
     def _on_ModelReported(self, ev: ModelReported, a: Agent, at: float) -> None:
         a.actual_model = ev.model
@@ -582,6 +606,8 @@ class _Change:
         g = self.agent(a.agent)
         if g:
             _add(g.holds, a.reason)
+            if a.reason == HoldReason.TURN and g.session:
+                g.session.compacted_at = 0.0
 
     def _do_ReleaseAgent(self, a: ReleaseAgent) -> None:
         g = self.agent(a.agent)
@@ -620,7 +646,17 @@ class _Change:
     def _do_Retry(self, a: Retry) -> None:
         g = self.agent(a.agent)
         if g:
+            if a.state is None and g.retry and g.retry.repair_stage == "verified":
+                g.failed_why = ""
             g.retry = a.state
+
+    def _do_QueueModel(self, action: QueueModel) -> None:
+        self.known(action.agent).queued_model = action.target
+
+    def _do_CheckSwitchSession(self, action: CheckSwitchSession) -> None:
+        sw = self.known(action.agent).switch
+        if sw and sw.created == action.switch_created:
+            sw.checked_at = self.now
 
     def _do_StartSwitch(self, a: StartSwitch) -> None:
         g = self.agent(a.switch.agent)
@@ -634,8 +670,15 @@ class _Change:
         if g is None:
             return
         g.switch = replace(sw, step_at=sw.step_at or self.now)
+        if sw.step == SwitchStep.OPENING and not sw.first_message:
+            g.actual_model = ""
         if sw.step == SwitchStep.DONE:
             g.choice, g.session_key = sw.target, sw.target.session_key
+            g.choice_since, g.failed_why = self.now, ""
+            model = "/".join(x for x in (sw.target.provider, sw.target.model) if x) or sw.target.label
+            change = ModelChange(self.now, model, sw.reason.value, sw.trigger_error or sw.error,
+                                 returned=bool(sw.old and sw.old.choice.name and not sw.target.name))
+            g.model_history = [*g.model_history[-19:], change]
             # An idle switch need not start a turn. Its predecessor's last report
             # must not override the new session selection until the next output.
             if not same_model(sw.target, g.actual_model):
@@ -677,6 +720,8 @@ class _Change:
         if g is None or g.lifecycle == Lifecycle.DELETED:
             return
         g.lifecycle = a.lifecycle
+        if not g.is_open:
+            g.queued_model = None
         for j in self.s.open_jobs(g.id):
             if not g.is_open and j.state != JobState.RUNNING:
                 self.job(j.id).woke = True
@@ -1057,7 +1102,7 @@ class Store:
         with self._mutex, self._change() as c:
             a = c.known(agent)
             for k, v in kw.items():
-                if k not in ("caps", "choices", "display", "cwd", "fresh_session"):
+                if k not in ("caps", "choices", "display", "cwd", "fresh_session", "route_digest"):
                     raise StoreError(f"not the engine's: {k}")
                 setattr(a, k, [_take(x) for x in v] if k == "choices" else _take(v) if k == "caps" else v)
 

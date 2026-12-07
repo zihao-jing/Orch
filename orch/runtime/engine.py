@@ -17,9 +17,13 @@ from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Union
 
 import yaml
 
+from ..config import ConfigError
 from . import contracts as C
-from . import golden, labels, milestones, models, texts
-from .adapters.base import AdapterError
+from . import golden, labels, milestones, models, reminders, texts
+from .adapters.base import AdapterError, ProcessNotRunning
+from .adapters.claude import surviving_shell_jobs
+from .adapters.codex import CodexAdapter, codex_env
+from .adapters.opencode import OpenCodeAdapter
 from .store import Store
 
 LOG = logging.getLogger(__name__)
@@ -55,6 +59,7 @@ class Engine:
         self._last_jobs = {}
         self._closing_workers = set()
         self._opening = set()
+        self._status_markdown = None
         self._starting = True
         self._closed = True
         self._stop_requested = False
@@ -63,13 +68,18 @@ class Engine:
         self.tick_s = settings.get("tick_s", 5)
         self.jobs_check_s = settings.get("jobs_check_s", 60)
 
-    def start(self, snap_or_none: Optional[C.Snapshot]) -> None:
+    def start(self, snap_or_none: Optional[C.Snapshot], goal: str = "") -> None:
+        """`goal`: the monitor's goal from its config. A saved run that began with no goal takes it now, as long as
+        the manager has not planned anything yet."""
         with self._lock:
             if not self._closed:
                 raise RuntimeError("the engine is already open")
             options = dict(parse=labels.parse, read_checklist=milestones.read_checklist, read_board=golden.read_board)
             self.store = (Store(self.run_dir, self.clock, **options) if snap_or_none is None else
                           Store.create(self.run_dir, self.clock, snap_or_none, **options))
+            saved = self.store.snapshot()
+            if snap_or_none is None and goal.strip() and not saved.run.goal.strip() and not saved.milestones:
+                self.store.configure(run=replace(saved.run, goal=goal.strip()))
             self._starting, self._closed, self._stop_requested = True, False, False
             self._smoked = SimpleQueue()
             self._smoke_stop = threading.Event()
@@ -84,6 +94,7 @@ class Engine:
             except BaseException:
                 self.close()
                 raise
+            self._sync_team_status()
             self._fill_catalog()
 
     def _fill_catalog(self) -> None:
@@ -119,7 +130,21 @@ class Engine:
                 try:
                     choice = self._proc_choice(agent)
                     adapter = self._make_adapter(agent.id, choice)
-                    attached[agent.id] = (adapter, agent.proc, adapter.reconnect(agent.proc))
+                    if isinstance(adapter, CodexAdapter):
+                        turn = self.store.snapshot().turns.get(agent.id)
+                        boundary = agent.proc.read_pos.partition("/")[0]
+                        key = f"{agent.id}/{agent.proc.stream}/turn:{boundary}"
+                        replay_boundary = bool(boundary and turn and turn.status == C.TurnStatus.RUNNING
+                                               and self.store.handled(key + ":start")
+                                               and not self.store.handled(key + ":end"))
+                        session = agent.switch.new if agent.switch and choice.same(agent.switch.target) else agent.session
+                        adapter.spec = self._spec(agent.id, choice, session, self.run_dir)
+                        connected = adapter.reconnect(agent.proc, replay_boundary=replay_boundary)
+                    else:
+                        connected = adapter.reconnect(agent.proc)
+                    if connected:
+                        self.store.set_agent(agent.id, caps=adapter.caps)
+                    attached[agent.id] = (adapter, agent.proc, connected)
                     self._remember_prompt(agent.id)
                 except Exception as exc:
                     failures[agent.id] = (agent.proc, exc)
@@ -139,14 +164,15 @@ class Engine:
             if connected and current and current.stream == proc.stream:
                 cause = f"{proc.stream}/{started.key}"
                 self._event(C.Reconnected(name, self._last_tick, cause))
-                self._check_jobs(name, adapter, cause)
+                self._check_jobs(name, adapter, cause, recover_lost=True)
                 self._check_doubt(name, adapter, replaced=False, skip_resends=True)
         for name, (proc, exc) in failures.items():
             if self.store.snapshot().agents[name].proc == proc:
                 self._adapter_failed(name, exc, proc.stream)
         for agent in self.store.snapshot().agents.values():
-            if agent.proc is None and self.store.snapshot().running_jobs(agent.id):
-                self._event(C.JobsChecked(agent.id, started.at, started.key))
+            if agent.proc is None and any(j.agent == agent.id and j.state != C.JobState.ENDED
+                                          for j in self.store.snapshot().jobs.values()):
+                self._check_jobs(agent.id, None, started.key, recover_lost=True)
         self._event(started)
         self._starting = False
         if self.store.snapshot().run.audit_running:  # an audit cut off by the end of Orch
@@ -197,16 +223,25 @@ class Engine:
             happened = self._reconcile_lifecycle() or happened
             now = self.clock.now()
             self._expire_compacts(now)
-            for name, adapter in list(self.adapters.items()):
+            for name in self.store.snapshot().agents:
                 if (self.store.snapshot().running_jobs(name)
                         and now - self._last_jobs.get(name, self._last_tick) >= self.jobs_check_s):
-                    happened = self._check_jobs(name, adapter, f"periodic/{now}") or happened
+                    happened = self._check_jobs(name, self.adapters.get(name), f"periodic/{now}") or happened
             if now - self._last_tick >= self.tick_s:
                 self._last_tick = now
+                for agent in self.store.snapshot().agents.values():
+                    if agent.retry and agent.is_open and agent.session and not agent.switch and not agent.on_backup:
+                        try:
+                            self._observe_route(agent, self._resolved_choice(agent.id, agent.choice))
+                        except (OSError, ValueError, ConfigError, yaml.YAMLError) as exc:
+                            LOG.warning("Could not read route for %s (%s)", agent.id, type(exc).__name__)
                 self._event(C.Tick(at=now))
                 self._auto_audit()
                 happened = True
-            return self._flush_sends() or happened
+            happened = self._flush_sends() or happened
+            if happened:
+                self._sync_team_status()
+            return happened
 
     def run(self, stop_event: threading.Event) -> None:
         with self._board_guard:
@@ -305,11 +340,24 @@ class Engine:
                 self._write_live(ev, turn.id)
         return True
 
+    def _sync_team_status(self) -> None:
+        snap = self.store.snapshot()
+        status = reminders.team_status(snap)
+        path = self.run_dir / "status.md"
+        if status != self._status_markdown or not path.exists():
+            try:
+                self._write(path, status)
+                self._status_markdown = status
+            except OSError as exc:
+                LOG.warning("Cannot write team status %s: %s", path, exc)
+
     def _write_live(self, event: Union[C.Text, C.ToolStart], turn_id: str) -> None:
         kind, text = ("text", event.text) if isinstance(event, C.Text) else ("tool", event.label)
         if not text:
             return
         item = {"at": event.at, "k": kind, "s": C.redact(text), "turn": turn_id}
+        if isinstance(event, C.Text) and event.block_id:
+            item["block_id"] = event.block_id
         if isinstance(event, C.ToolStart):
             item.update(tool_id=event.tool_id, call=C.redact(event.call))
         directory = self.run_dir / "live"
@@ -413,6 +461,11 @@ class Engine:
         return happened
 
     def _engine_command(self, ev: C.UserCommand, snap: C.Snapshot):
+        if isinstance(ev, C.CompactWorker):
+            why = snap.compact_unavailable(ev.agent)
+            if why:
+                return [C.CommandReply(ev.id, ok=False, data={"why": why})]
+            return [C.CompactWorkerSession(ev.agent, snap.agents[ev.agent].session.session_id, ev.id)]
         if isinstance(ev, C.StopOrch):
             return [C.CommandReply(ev.id, data={"stop_orch": True, "stop_agents": ev.agents})]
         if isinstance(ev, (C.StopAgents, C.StartAgents)):
@@ -485,10 +538,32 @@ class Engine:
                 self.update_requested = True
         elif isinstance(a, C.FailAgent):
             self._event(C.AgentFailed(a.agent, intent.created, intent.id, a.error, str(a.why)))
+        elif isinstance(a, C.CheckSwitchSession):
+            agent = self.store.snapshot().agents[a.agent]
+            sw = agent.switch
+            if sw and sw.created == a.switch_created and sw.first_message == a.first_message:
+                self._check_switch_session(intent, agent, sw)
         elif isinstance(a, C.RestartSession):
             self._restart(a.agent, intent, replay)
         elif isinstance(a, (C.StartSwitch, C.AdvanceSwitch)):
             return self._switch(intent, a.switch, replay)
+        elif isinstance(a, C.CompactWorkerSession):
+            if not self._reply_path(a.command_id).exists():
+                snap = self.store.snapshot()
+                agent = snap.agents.get(a.agent)
+                why = snap.compact_unavailable(a.agent)
+                if not agent or not agent.session or agent.session.session_id != a.session_id:
+                    why = "The agent session changed."
+                elif replay and self._effect_path("compact", a.agent).exists():
+                    why = "The previous compaction request is still pending."
+                elif not why:
+                    try:
+                        if not self._start_compact(agent, intent):
+                            why = "The CLI did not accept the compaction request."
+                    except (AdapterError, OSError, ValueError) as exc:
+                        why = C.redact(str(exc)) or "The CLI could not start compaction."
+                reply = C.CommandReply(a.command_id, ok=not why, data={"why": why} if why else {})
+                self._perform(self.store.act(intent.id + "/reply", [reply]))
         elif isinstance(a, C.RefreshSession):
             self._refresh(intent, a, replay)
         elif isinstance(a, C.SmokeTest):
@@ -576,6 +651,8 @@ class Engine:
         adapter = self.adapters.get(agent.id)
         if adapter is None:
             return None
+        if agent.role == C.Role.MANAGER:
+            self._sync_team_status()
         r = C.Rendered(msg.rendered, msg.given) if msg.attempts else texts.render(self.store.snapshot(), msg)
         if not self.store.begin_send(msg.id, r.text, r.given):
             return None
@@ -585,7 +662,8 @@ class Engine:
             adapter.send(msg.id, r.text)
         except Exception as exc:
             self._event(C.SendFailed(agent.id, self.clock.now(), f"{msg.id}/{msg.attempts}", msg.id,
-                                     self._error(exc), str(exc)))
+                                     self._error(exc), str(exc),
+                                     agent.proc.stream if isinstance(exc, ProcessNotRunning) else ""))
             return str(exc) or type(exc).__name__
         if not adapter.caps.sends_while_writing:
             self._awaiting_turn.add(agent.id)
@@ -648,6 +726,9 @@ class Engine:
             return Engine._session_choice(agent)  # nothing new is open before OPENING
         if sw and sw.step == C.SwitchStep.HANDOVER and sw.new and proc and proc.started >= sw.new.started:
             return sw.new.choice  # the session that is writing or receiving the handover
+        if (sw and sw.step == C.SwitchStep.OPENING and sw.target.backend == "codex" and sw.new and proc
+                and sw.old and sw.old.session_id != sw.new.session_id and proc.stream == sw.new.session_id):
+            return sw.target  # a reused Codex server can predate the switch; its stream identifies the thread
         if sw and proc and (sw.step == C.SwitchStep.CONFIRMING
                             or sw.step == C.SwitchStep.OPENING and proc.started >= sw.step_at):
             return sw.target  # OPENING saved, then the new CLI started; a crash before that leaves the old one
@@ -661,12 +742,32 @@ class Engine:
         snap = self.store.snapshot()
         return Path(snap.run.workspace, ".orch", "agents", name, "agent.yaml")
 
+    def _observe_route(self, agent: C.Agent, choice: C.Choice, *, baseline: bool = False) -> None:
+        env = codex_env(choice.env) if choice.backend == "codex" else {**os.environ, **choice.env}
+        route = {key: value for key, value in env.items()
+                 if key.lower().endswith(("_proxy", "_base_url", "_api_base"))}
+        if choice.backend == "codex":
+            route["provider"] = models.codex_endpoint(env)
+        digest = hashlib.sha256(json.dumps([choice.backend, choice.provider, route], sort_keys=True).encode()).hexdigest()
+        if agent.route_digest == digest:
+            return
+        if agent.route_digest and not baseline:
+            self._event(C.RouteChanged(agent.id, self.clock.now(), digest, digest))
+        else:
+            # Older snapshots have no comparison point. A restart alone is never evidence of a new route.
+            self.store.set_agent(agent.id, route_digest=digest)
+
+    def _resolved_choice(self, name: str, choice: C.Choice) -> C.Choice:
+        path = self._agent_yaml(name)
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if data is not None and not isinstance(data, dict):
+            raise ConfigError("Expected an agent configuration mapping")
+        return models.resolve(choice, self.settings, data or {})
+
     def _spec(self, name: str, choice: C.Choice, session: Optional[C.SessionRef], run_dir: Path) -> C.AgentSpec:
         snap = self.store.snapshot()
         agent = snap.agents[name]
-        path = self._agent_yaml(name)
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        resolved = models.resolve(choice, self.settings, data or {})
+        resolved = self._resolved_choice(name, choice)
         return C.AgentSpec(name, agent.role, resolved, (session.cwd if session else "") or agent.cwd,
                            texts.system_prompt(snap, name), str(run_dir))
 
@@ -686,6 +787,8 @@ class Engine:
         try:
             try:
                 spec = self._spec(name, choice, session, self.run_dir)
+                agent = self.store.snapshot().agents[name]
+                self._observe_route(agent, spec.choice, baseline=bool(agent.switch))
                 adapter = self._make_adapter(name, choice)
                 proc = adapter.start(spec, session)
             except Exception as exc:
@@ -760,8 +863,20 @@ class Engine:
                     self._check_jobs(name, adapter, ev.key)
             if isinstance(ev, (C.TurnStarted, C.TurnEnded, C.ProcessExited)):
                 self._awaiting_turn.discard(name)
+            if (isinstance(ev, C.ProcessExited) and self.store.handled(ev.key)
+                    and self.adapters.get(name) is adapter and adapter.exited):
+                # An older ledger can already contain this PID's exit while still referencing the dead CLI.
+                current = self.store.snapshot().agents[name].proc
+                if (current and adapter.proc and current.stream == ev.stream == adapter.proc.stream
+                        and (current.pid, current.started) == (adapter.proc.pid, adapter.proc.started)):
+                    uid = f"reconcile/{current.started}/{ev.uid}"
+                    ev = replace(ev, uid=uid)
+                    generation = 0
+                    while self.store.handled(ev.key):
+                        generation += 1
+                        ev = replace(ev, uid=f"{uid}/{generation}")
             happened = self._event(ev, record_live=not catching_up) or happened
-            if isinstance(ev, C.SessionChanged) and ev.change == C.SessionChange.COMPACTED:
+            if isinstance(ev, C.SessionChanged) and ev.change in (C.SessionChange.COMPACTED, C.SessionChange.COMPACT_FAILED):
                 self._release_compact(name, ev.key)
             if isinstance(ev, C.ProcessExited):
                 agent = self.store.snapshot().agents[name]
@@ -769,7 +884,7 @@ class Engine:
                     self._detach(name)
                     self._release_compact(name, ev.key)
                     if self.store.snapshot().running_jobs(name):
-                        self._event(C.JobsChecked(name, ev.at, ev.key))
+                        self._check_jobs(name, None, ev.key)
             if self.adapters.get(name) is not adapter:
                 break
             # Never send into a process while reading its missed turns during startup.
@@ -777,17 +892,24 @@ class Engine:
                 happened = self._flush_sends() or happened
         return happened
 
-    def _check_jobs(self, name: str, adapter: C.Adapter, cause: str) -> bool:
-        if not adapter.caps.job_record:
+    def _check_jobs(self, name: str, adapter: Optional[C.Adapter], cause: str, *, recover_lost: bool = False) -> bool:
+        if adapter and not adapter.caps.job_record:
             return False
         now = self.clock.now()
         self._last_jobs[name] = now
         try:
-            jobs = tuple(adapter.jobs())
+            jobs = list(adapter.jobs()) if adapter else []
         except Exception as exc:
             self._adapter_failed(name, exc, f"jobs/{cause}")
             return True
-        return self._event(C.JobsChecked(name, now, cause, jobs))
+        snap = self.store.snapshot()
+        sessions = [ref.session_id for ref in snap.agents[name].sessions.values() if ref.choice.backend == "claude"]
+        if sessions:
+            listed = {j.id for j in jobs}
+            missing = [j for j in snap.jobs.values() if j.agent == name and j.id not in listed and
+                       (j.state == C.JobState.RUNNING or recover_lost and j.state == C.JobState.LOST)]
+            jobs.extend(surviving_shell_jobs(sessions, missing))
+        return self._event(C.JobsChecked(name, now, cause, tuple(jobs)))
 
     @staticmethod
     def _error(exc: Exception) -> C.ErrorClass:
@@ -827,6 +949,10 @@ class Engine:
             return self._smoke(intent, agent.id, switch.target)
         if not agent.is_open or agent.stopped_by_user:
             return True
+        recovering = replay or intent.id.startswith("OrchStarted/")
+        if (switch.step == C.SwitchStep.OPENING and switch.new and recovering
+                and self._check_switch_session(intent, agent, switch)):
+            return True
         if switch.step == C.SwitchStep.OPENING and not self._restarted(agent.id, intent, replay):
             self._stop(agent.id)
             if self.store.snapshot().agents[agent.id].proc is None:
@@ -839,21 +965,30 @@ class Engine:
                 self._open(agent.id, switch.old.choice, switch.old, intent.id)
         return True
 
+    def _check_switch_session(self, intent: C.Intent, agent: C.Agent, sw: C.Switch) -> bool:
+        adapter = self.adapters.get(agent.id)
+        if not agent.proc or not sw.new or agent.proc.stream != sw.new.session_id:
+            return False
+        if isinstance(adapter, CodexAdapter) and sw.target.backend == "codex" and adapter.thread_id == sw.new.session_id:
+            session, model, answered = adapter.check_session(sw.first_message, sw.target)
+        elif (isinstance(adapter, OpenCodeAdapter) and sw.target.backend == "opencode"
+              and sw.step == C.SwitchStep.OPENING and adapter.sid == sw.new.session_id):
+            session, model, answered = adapter.sid, adapter.session_model(sw.target), False
+        else:
+            return False
+        if session != sw.new.session_id or not model or not models.same_model(sw.target, model):
+            return False
+        self._event(C.SwitchSessionChecked(agent.id, intent.created, intent.id, session, model, answered,
+                                           sw.created, sw.first_message))
+        return True
+
     def _refresh(self, intent: C.Intent, action: C.RefreshSession, replay: bool) -> None:
         snap = self.store.snapshot()
         agent = snap.agents[action.agent]
         if not agent.is_open or agent.stopped_by_user or not snap.settled(agent.id):
             return
-        adapter = self.adapters.get(agent.id)
-        if action.mode == "compact" and agent.proc and adapter and adapter.caps.compacts:
-            path = self._effect_path("compact", agent.id)
-            compacting = path.exists()
-            if not compacting:
-                self._write(path, str(self.clock.now()))
-            self.store.act(f"{intent.id}/hold", [C.HoldAgent(agent.id, C.HoldReason.TURN)])
-            if compacting or adapter.compact():
-                return
-            self._release_compact(agent.id, intent.id)
+        if action.mode == "compact" and self._start_compact(agent, intent):
+            return
         if not self._restarted(agent.id, intent, replay):
             self._stop(agent.id)
             if self.store.snapshot().agents[agent.id].proc is not None:
@@ -864,6 +999,24 @@ class Engine:
             ev = C.EngineEvent(agent.id, intent.created, intent.id)
             message = C.Message(C.new_id("engine", ev), recipient=agent.id, text=C.TextRef(C.TextKey.SESSION_FRESH))
             self._perform(self.store.act(intent.id, [C.Send(message)]))
+
+    def _start_compact(self, agent: C.Agent, intent: C.Intent) -> bool:
+        adapter = self.adapters.get(agent.id)
+        if not (agent.proc and adapter and adapter.caps.compacts):
+            return False
+        path = self._effect_path("compact", agent.id)
+        in_progress = path.exists()
+        if not in_progress:
+            self._write(path, str(self.clock.now()))
+        self.store.act(f"{intent.id}/hold", [C.HoldAgent(agent.id, C.HoldReason.TURN)])
+        try:
+            if in_progress or adapter.compact():
+                return True
+        except (AdapterError, OSError, ValueError):
+            self._release_compact(agent.id, intent.id)
+            raise
+        self._release_compact(agent.id, intent.id)
+        return False
 
     def _release_compact(self, name: str, cause: str) -> None:
         path = self._effect_path("compact", name)
@@ -900,7 +1053,10 @@ class Engine:
                     result = models.smoke_test(adapter, spec, self.clock, wait)
             except Exception as exc:
                 result = C.SmokeResult(name, intent.created, choice=choice, why=str(exc), error=self._error(exc))
-            results.put((intent, replace(result, at=intent.created, uid=intent.id)))
+            repair = intent.action.repair_id if isinstance(intent.action, C.SmokeTest) else ""
+            switch = intent.action.switch if isinstance(intent.action, (C.StartSwitch, C.AdvanceSwitch)) else None
+            results.put((intent, replace(result, at=intent.created, uid=intent.id, repair_id=repair,
+                                         switch_probe=switch.probe_key if switch else "")))
 
         threading.Thread(target=test, name=f"orch-smoke-{name}", daemon=True).start()
         return False
@@ -993,9 +1149,10 @@ class Engine:
             adapter = self.adapters.get(name)
             if adapter and terminal:
                 said = adapter.transcript(agent.session, terminal["opened"])
-                if terminal.get("shared"):
-                    said = [line for line in said if line.by == C.USER]
-                event = replace(event, said=tuple(said))
+                if said is not None:
+                    if terminal.get("shared"):
+                        said = [line for line in said if line.by == C.USER]
+                    event = replace(event, said=tuple(said), opened=terminal["opened"])
         self._event(event)
         path.unlink(missing_ok=True)
 

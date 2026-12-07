@@ -10,6 +10,12 @@ class TestJobs(RuntimeCase):
         self.advance()
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.WAITING_JOB)
         self.assertEqual(self.state.turns[W1].ending, C.Ending.INTERMEDIATE)
+        status_file = self.path / "run" / "status.md"
+        status = status_file.read_text()
+        self.assertIn("## worker-1", status)
+        self.assertIn("Paired with: critic", status)
+        self.assertIn("Job (running): train", status)
+
         self.advance()
         self.advance()
         # docs/pairs.md: "job still running" is recorded for the dashboard, never sent to the manager
@@ -25,6 +31,7 @@ class TestJobs(RuntimeCase):
         self.assert_received_once(LEAD, body="Training complete.", key=C.TextKey.WORKER_FINAL)
         self.assertFalse(self.incoming(W1, key=C.TextKey.JOB_WAKEUP))
         self.assertTrue(self.state.jobs[f"{W1}/train"].woke)
+        self.assertNotIn("Job (running): train", status_file.read_text())
         self.assertEqual(self.state.agents[W1].status, C.AgentStatus.IDLE)
 
     def test_S03_JOB_5_ended_job_without_wake_gets_one_fallback(self):

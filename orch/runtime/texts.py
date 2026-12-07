@@ -362,7 +362,7 @@ def _discussion_apply(t: _Text) -> str:
 
 def _worker_line(t: _Text) -> str:
     status = _phrase("status", t.get("status"))
-    if status == STATUS[AgentStatus.WAITING_JOB]:
+    if t.get("jobs"):
         status += t.jobs(" (", ")")
     elif status == STATUS[AgentStatus.IDLE] and t.get("idle_since"):
         status += f" for {duration(t.snap.now - float(t.get('idle_since')))}"
@@ -373,6 +373,10 @@ def _worker_line(t: _Text) -> str:
     if c:
         pair = f" | {c.get('id')}: {_phrase('status', c.get('status'))}" + (
             "; its review is unanswered" if c.get("open_report") else "")
+        if c.get("assignment"):
+            pair += f"; assigned: {c['assignment']}"
+        if c.get("jobs"):
+            pair += "; jobs: " + ", ".join(c["jobs"])
     return f"{t.get('worker')}: {status}; {work}{report}{pair}"
 
 
@@ -482,6 +486,8 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.MONITOR_CHECK: _monitor_check,
     K.DISCUSSION_APPLY: _discussion_apply,
     # reminder lines
+    K.REM_REVIEW_NEXT: "Record the verified items or send the worker the specific checks that still fail.",
+    K.REM_TEAM_STATUS: "Team status: `{path}`.",
     K.REM_WORKER_LINE: _worker_line,
     K.REM_WORKERS: _workers,
     K.REM_JOB_UPDATE: "Reply to {worker} only if it needs an answer or a change of direction.",
@@ -548,7 +554,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.COMMAND_REFUSED: lambda t: next((s for k, s in REFUSED.items() if str(k) == str(t.get("why"))), t.value("why")),
     # notices in the chat, for the user
     K.NOTE_AGENT_FAILED: "{agent} has failed: {why}.",
-    K.NOTE_WAKEUP_SENT: "{worker} did not continue by itself after its job ended ({jobs}), so it was told to.",
+    K.NOTE_WAKEUP_SENT: "Orch queued a job-status message for {worker} ({jobs}).",
     K.NOTE_MONITOR_FAILED: "{monitor} could not check {worker}: {why}.",
     K.NOTE_SWITCHED: lambda t: t.fill("{agent} now runs on {choice}") + (", in a new conversation." if t.get("new_session")
                                                                           else ", in the same conversation."),

@@ -18,17 +18,19 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import time
 import uuid as uuidlib
 from dataclasses import replace
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..contracts import (AgentEvent, AgentSpec, Caps, Discarded, ErrorClass, Job, JobEnded, JobNoticed, JobStarted,
                          JobState, ModelInfo, ModelReported, ProcRef, ProcessExited, Received, Said, SessionChange,
                          SessionChanged, SessionRef, Text, ToolEnd, ToolStart, TurnEnded, TurnStarted, TurnStatus,
                          USER)
-from .base import AdapterError, BaseAdapter, classify_error, job_id
+from .base import AdapterError, BaseAdapter, ProcessNotRunning, classify_error, job_id
 
 BASH_LIMIT_MS = "86400000"  # Claude ends a background job at 30 minutes (2 hours at most) unless both are raised
 NO_BACKGROUND = ("Bash(nohup *)", "Bash(setsid *)", "Bash(*&)", "Bash(* & *)")  # jobs must use the CLI's own option
@@ -55,8 +57,26 @@ def from_uuid(value: Any) -> str:
     return "x" + "".join(m.groups()) if m else ""
 
 
+@lru_cache(maxsize=1)
+def _linux_boot_time() -> int:
+    with open("/proc/stat", "rb") as f:
+        for line in f:
+            if line.startswith(b"btime "):
+                return int(line.split()[1])
+    raise OSError("missing boot time in /proc/stat")
+
+
 def _ps(pid: int) -> Optional[Tuple[float, str]]:
     """(start time, state) of a process, or None."""
+    if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                # The command in parentheses can contain spaces and closing parentheses.
+                fields = f.read().rsplit(b") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        started = _linux_boot_time() + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return started, fields[0].decode("ascii")
     try:
         out = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
                              env={**os.environ, "LC_ALL": "C"}).stdout.split()
@@ -69,6 +89,39 @@ def _running(pid: int, started: float) -> bool:
     """The process with this pid and start time lives (not a zombie, not a later process with the same pid)."""
     info = _ps(pid) if pid > 0 else None
     return bool(info) and not info[1].startswith("Z") and (not started or abs(info[0] - started) < 3)
+
+
+def surviving_shell_jobs(sessions: List[str], missing: List[Job]) -> List[Job]:
+    """A Claude shell can outlive its CLI. Match an open output stream to a known session and task."""
+    remaining = {f"{sid}/tasks/{j.id.split('/', 1)[-1]}.output": j for sid in sessions if sid for j in missing}
+    if not remaining:
+        return []
+    found: Dict[str, Job] = {}
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return []
+    for pid in pids:
+        if not pid.isdecimal():
+            continue
+        for fd in ("1", "2"):
+            descriptor = f"/proc/{pid}/fd/{fd}"
+            try:
+                path = os.readlink(descriptor)
+            except OSError:
+                continue
+            job = remaining.get("/".join(path.rsplit("/", 3)[-3:]))
+            if job is None or job.id in found:
+                continue
+            try:
+                modified = os.stat(descriptor).st_mtime
+            except OSError:
+                continue  # process exited during the check
+            found[job.id] = replace(job, state=JobState.RUNNING, ended=0.0, exit_code=None,
+                                    last_progress=max(job.last_progress, modified))
+        if len(found) == len(missing):
+            break
+    return list(found.values())
 
 
 def _descendants(pid: int) -> Set[int]:
@@ -304,6 +357,10 @@ class ClaudeAdapter(BaseAdapter):
 
     # -------------------------------------------------------------------------------------------- the process
 
+    @property
+    def exited(self) -> bool:
+        return self._dead_reported
+
     def _alive(self) -> bool:
         if not self._pid:
             return False
@@ -378,7 +435,7 @@ class ClaudeAdapter(BaseAdapter):
         if not self._joined or not self._fifo:
             raise AdapterError("not connected", ErrorClass.OTHER)
         if not self._alive():
-            raise AdapterError("the CLI is not running", ErrorClass.TRANSIENT)
+            raise ProcessNotRunning("the CLI is not running")
         data = memoryview((line + "\n").encode())
         try:
             fd = os.open(self._fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -514,7 +571,7 @@ class ClaudeAdapter(BaseAdapter):
             self._open = False
             self._queue.append(self._ev(TurnEnded, uid=f"end:{self._pid}", text="", detail=detail,
                                         status=TurnStatus.STOPPED if asked else TurnStatus.ERROR,
-                                        error=None if asked else ErrorClass.TRANSIENT))
+                                        error=None if asked else ErrorClass.TRANSIENT, meta={"cli_exit": True}))
             reported = not asked
         elif not asked and not self._lost and _LOST.search(detail):
             self._queue.append(self._ev(SessionChanged, uid=f"lost:{self._pid}", change=SessionChange.LOST,
@@ -522,7 +579,7 @@ class ClaudeAdapter(BaseAdapter):
             self._lost = True
         code = self._popen.returncode if self._popen is not None and self._popen.pid == self._pid else None
         self._queue.append(self._ev(ProcessExited, uid=f"exit:{self._pid}", exit_code=code, detail=detail, asked=asked,
-                                    reported=reported or self._lost))
+                                    reported=reported or self._lost, interrupted_turn=reported))
 
     def _tail(self) -> str:
         err = re.sub(r"(out-\d+)\.jsonl$", lambda m: m.group(1).replace("out", "err") + ".txt", self._out)
@@ -690,7 +747,7 @@ class ClaudeAdapter(BaseAdapter):
                 continue
             if b.get("type") == "text" and not synthetic:
                 self._parts.append(str(b.get("text", "")))
-                out.append(self._ev(Text, text=str(b.get("text", ""))))
+                out.append(self._ev(Text, text=str(b.get("text", "")), block_id=str(len(self._parts))))
             elif b.get("type") in ("thinking", "redacted_thinking"):
                 out.append(self._ev(Text, text=""))
             elif b.get("type") == "tool_use":
@@ -714,7 +771,8 @@ class ClaudeAdapter(BaseAdapter):
         if self._compacting:  # our own /compact: the boundary says it, a CLI that has none (Qwen) ends here
             self._compacting = False
             done, self._compact_done = self._compact_done, False
-            return [] if done else [self._ev(SessionChanged, session_id=self._sid, change=SessionChange.COMPACTED)]
+            change = SessionChange.COMPACT_FAILED if self._failure(r, text) else SessionChange.COMPACTED
+            return [] if done else [self._ev(SessionChanged, session_id=self._sid, change=change)]
         failed = self._failure(r, text)
         out: List[AgentEvent] = []
         if not self._open:
@@ -750,7 +808,7 @@ class ClaudeAdapter(BaseAdapter):
         detail = (text or " ".join(errors) or str(r.get("subtype", "")))[:2000]
         if _LOST.search(blob) or r.get("terminal_reason") == "prompt_too_long":
             return ErrorClass.SESSION_LOST, detail
-        if synth == "billing_error":
+        if synth == "billing_error" or r.get("api_error_status") == 402 or re.search(r"\bAPI Error:\s*402\b", blob):
             return ErrorClass.BILLING, detail
         if synth in ("rate_limit", "server_error") or _LIMIT.search(blob) or _NETWORK.search(blob):
             return ErrorClass.TRANSIENT, detail
@@ -784,16 +842,16 @@ class ClaudeAdapter(BaseAdapter):
     def terminal_command(self, spec: AgentSpec, session: SessionRef) -> List[str]:
         return self._args(spec, session.session_id, True, True)
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
         if not self.history:
-            return []
+            return None
         paths = glob.glob(os.path.join(os.path.expanduser(self.history), "*", f"{session.session_id}.jsonl"))
         said: List[Said] = []
         try:
             with open(paths[0], encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
         except (IndexError, OSError):
-            return said
+            return None
         for line in lines:
             try:
                 r = json.loads(line)

@@ -1,15 +1,15 @@
 """Which reminder lines go with a message (PRM-3, 4, 5). Pure: the same snapshot, message and random source give the
 same lines, so a replay or resend never changes them. texts.py words them and puts them into one tag.
 
-Every turn: only the manager's lines for each worker and its critic (docs/pairs.md). What a session has not seen yet (golden board, pool of workers,
-...) is remembered in SessionRef.given and shown once. Everything else is picked at random, each with its own chance.
+An open discussion gets an entry reminder once. Apply shows the team and review handoffs show one pair.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .contracts import (Agent, AgentStatus, DiscussionPhase, Gate, Message, Role, Snapshot, SwitchStep, TextKey,
+from .contracts import (Agent, AgentStatus, DiscussionPhase, Gate, Message, Role, Snapshot, SwitchStep, TextKey, redact,
                         TextRef)
 
 PROMPTS = Path(__file__).with_name("prompts")
@@ -19,7 +19,7 @@ CHANCES: Dict[TextKey, float] = {
     TextKey.REM_GOLDEN_USE: 0.25,
     TextKey.REM_GOLDEN_KEEP: 0.25,
     TextKey.REM_MESSAGE_CRITIC: 0.3,  # also REM_OPEN_GATES
-    TextKey.REM_WORKERS: 0.15,
+    TextKey.REM_WORKERS: 0.15,  # retained RNG slot for replay compatibility
     TextKey.REM_UNWATCHED: 0.25,
     TextKey.REM_DISCUSSION: 0.4,
     TextKey.REM_NIGHT: 0.25,
@@ -72,6 +72,14 @@ def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Di
     out: List[TextRef] = []
     given: Dict[str, str] = {}
     if agent.role == Role.MANAGER:
+        discussion = snap.discussions.get(agent.id)
+        if discussion and message.key != TextKey.DISCUSSION_APPLY:
+            mark = str(discussion.started)
+            if discussion.phase == DiscussionPhase.OPEN and seen.get("discussion") != mark:
+                return [TextRef(TextKey.REM_DISCUSSION),
+                        TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap))})], {
+                            "discussion": mark, "team_status": status_digest(snap)}
+            return [], {}
         _pairs(snap, message, due, seen, out, given)
         _manager(snap, message, due, seen, out, given)
     elif agent.role == Role.CRITIC:
@@ -89,17 +97,25 @@ def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Di
 
 def _pairs(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
            given: Dict[str, str]) -> None:
-    """The manager's view of the team: each worker with its critic, every turn."""
-    # a failed worker, or one I stopped, keeps its status line but is not offered for work
+    applying = message.key == TextKey.DISCUSSION_APPLY
+    digest = status_digest(snap)
+    if seen.get("team_status") != digest:
+        out.append(TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap))}))
+        given["team_status"] = digest
     workers = [w.id for w in snap.workers if w.status != AgentStatus.FAILED and not w.stopped_by_user]
-    pool = ",".join(workers)
-    if seen.get("workers") != pool:
+    if applying:
         out.append(TextRef(TextKey.REM_WORKERS, {"workers": workers}))
-        given["workers"] = pool
-    elif due[TextKey.REM_WORKERS] and len(workers) > 1:
-        out.append(TextRef(TextKey.REM_WORKERS, {"workers": workers}))
-    for w in snap.workers:
-        out.append(TextRef(TextKey.REM_WORKER_LINE, worker_line(snap, w, message)))
+        for w in snap.workers:
+            out.append(TextRef(TextKey.REM_WORKER_LINE, worker_line(snap, w, message)))
+    elif message.key in (TextKey.WORKER_FINAL, TextKey.CRITIC_REPORT):
+        worker = snap.worker_of(message.sender) if message.key == TextKey.CRITIC_REPORT else snap.agents.get(message.sender)
+        if worker and worker.role == Role.WORKER:
+            out.append(TextRef(TextKey.REM_WORKER_LINE, worker_line(snap, worker, message)))
+        if message.key == TextKey.WORKER_FINAL:
+            out.append(TextRef(TextKey.REM_CRITIC_BOUNDARY))
+        else:
+            out.append(TextRef(TextKey.REM_REVIEW_NEXT))
+        return
     if message.key == TextKey.WORKER_INTERMEDIATE:
         out.append(TextRef(TextKey.REM_JOB_UPDATE, {"worker": message.sender}))
     if due[TextKey.REM_DEPENDENT_WORK]:
@@ -114,13 +130,21 @@ def _pairs(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dic
 def _manager(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
              given: Dict[str, str]) -> None:
     g = snap.golden
-    talking = _discussion(snap, message, due, seen, out, given)
+    if message.key == TextKey.DISCUSSION_APPLY:
+        given["discussion"] = ""
+    else:
+        agent = snap.agents[message.recipient]
+        if agent.discussion_end_notice:
+            out.append(TextRef(TextKey.REM_DISCUSSION_OVER))
+            given["discussion_end"] = agent.discussion_end_notice
+        if seen.get("discussion"):
+            given["discussion"] = ""
     if message.key in (TextKey.REVIEW_RUBRIC_MISSING, TextKey.REVIEW_SCORE_LOW) or (
             message.key == TextKey.GATE_ANSWERS and message.text.values.get("decide_again")):
         out.append(TextRef(TextKey.REM_REVIEW_DECISION))
-    if due[TextKey.REM_MANAGER_PAUSE] and not talking:
+    if due[TextKey.REM_MANAGER_PAUSE]:
         out.append(TextRef(TextKey.REM_MANAGER_PAUSE))
-    if due[TextKey.REM_MESSAGE_CRITIC] and not talking:
+    if due[TextKey.REM_MESSAGE_CRITIC]:
         out.append(TextRef(TextKey.REM_MESSAGE_CRITIC))
         gates = [gate_line(x) for x in snap.open_gates()]
         if gates:
@@ -165,42 +189,63 @@ def _golden(snap: Snapshot, due: Dict[TextKey, bool], seen: Dict[str, str], out:
         out.append(TextRef(TextKey.REM_GOLDEN_USE))
 
 
-def _discussion(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
-                given: Dict[str, str]) -> bool:
-    d = snap.discussions.get(message.recipient)
-    if message.key == TextKey.DISCUSSION_APPLY:
-        given["discussion"] = ""
-        return False
-    if d is not None:
-        mark = str(d.started)
-        if d.phase == DiscussionPhase.OPEN and (seen.get("discussion") != mark or due[TextKey.REM_DISCUSSION]):
-            out.append(TextRef(TextKey.REM_DISCUSSION))
-            given["discussion"] = mark
-        return True
-    agent = snap.agents[message.recipient]
-    if agent.role == Role.MANAGER and agent.discussion_end_notice:
-        out.append(TextRef(TextKey.REM_DISCUSSION_OVER))
-        given["discussion_end"] = agent.discussion_end_notice
-    if seen.get("discussion"):
-        given["discussion"] = ""
-    return False
+def status_path(snap: Snapshot) -> Path:
+    # The run directory is private to this monitor, even in a shared workspace.
+    return Path(snap.run.run_dir) / "status.md"
+
+
+def _team_state(agent: Agent) -> str:
+    if not agent.is_open:
+        return str(agent.lifecycle)
+    if agent.stopped_by_user:
+        return "stopped"
+    if agent.status != AgentStatus.FAILED:
+        if agent.switch and agent.switch.step != SwitchStep.PENDING:
+            return "switching"
+        if agent.retry:
+            return "retrying"
+    return str(agent.status)
+
+
+def team_status(snap: Snapshot) -> str:
+    lines = ["# Team status", "", f"Run `{snap.run.id}`"]
+    for a in snap.agents.values():
+        if a.role not in (Role.WORKER, Role.CRITIC) or not a.is_open:
+            continue
+        pair = snap.critic_of(a.id) if a.role == Role.WORKER else snap.worker_of(a.id)
+        lines.extend(["", f"## {a.id}", "", f"- Status: {_team_state(a)}"])
+        if pair:
+            lines.append(f"- Paired with: {pair.id}")
+        if a.assignment:
+            lines.append(f"- Assignment: {a.assignment.line}")
+        if a.open_report:
+            lines.append(f"- Report awaiting a response: {a.open_report}")
+        jobs = snap.open_jobs(a.id)
+        latest = max((j for j in snap.jobs.values() if j.agent == a.id and not j.open),
+                     key=lambda j: j.ended, default=None)
+        if latest:
+            jobs.append(latest)
+        for job in jobs:
+            outcome = f", exit {job.exit_code}" if job.exit_code is not None else ""
+            lines.append(f"- Job ({job.state}{outcome}): {job.label or job.id}")
+    return redact("\n".join(lines) + "\n")
+
+
+def status_digest(snap: Snapshot) -> str:
+    return hashlib.sha256(team_status(snap).encode()).hexdigest()[:16]
 
 
 def worker_line(snap: Snapshot, w: Agent, message: Optional[Message] = None) -> Dict[str, Any]:
     """The values of REM_WORKER_LINE. The report this very message holds does not count as unanswered."""
-    status: Any = w.status
-    if w.stopped_by_user:
-        status = "stopped"
-    elif w.status != AgentStatus.FAILED and w.switch is not None and w.switch.step != SwitchStep.PENDING:
-        status = "switching"
-    elif w.status != AgentStatus.FAILED and w.retry is not None:
-        status = "retrying"
+    status = _team_state(w)
     out = {"worker": w.id, "status": status, "assignment": w.assignment.line if w.assignment else "",
            "open_report": bool(w.open_report) and not (message and message.id == w.open_report),
            "idle_since": w.idle_since, "jobs": [short(j.label or j.id, 60) for j in snap.running_jobs(w.id)], "pair": {}}
     c = snap.critic_of(w.id) if w.role == Role.WORKER else None
     if c is not None:  # its own critic (docs/pairs.md)
-        out["pair"] = {"id": c.id, "status": "stopped" if c.stopped_by_user else c.status,
+        out["pair"] = {"id": c.id, "status": _team_state(c),
+                         "assignment": c.assignment.line if c.assignment else "",
+                         "jobs": [short(j.label or j.id, 60) for j in snap.running_jobs(c.id)],
                          "open_report": bool(c.open_report) and not (message and message.id == c.open_report)}
     return out
 

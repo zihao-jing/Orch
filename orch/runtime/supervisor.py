@@ -35,9 +35,10 @@ def _writing(snap: Snapshot, a: Agent) -> bool:
     return a.status == AgentStatus.WRITING or bool(t and t.status == TurnStatus.RUNNING)
 
 
-def _free(snap: Snapshot, a: Agent, switching_ok: bool = False) -> bool:
+def _free(snap: Snapshot, a: Agent, switching_ok: bool = False, *, job_wakeup: bool = False) -> bool:
     """Nothing keeps timers of this agent standing still: open, not failed, retrying, switching, held or stopped."""
-    return (a.is_open and not (a.failed_why or a.retry or (a.switch and not switching_ok) or a.holds
+    retry_blocks = a.retry and not (job_wakeup and a.retry.cli_resume and a.proc)
+    return (a.is_open and not (a.failed_why or retry_blocks or (a.switch and not switching_ok) or a.holds
                                or a.stopped_by_user) and not _writing(snap, a))
 
 
@@ -197,7 +198,7 @@ class _Timers:
     def wakeups(self) -> None:
         s = self.snap
         for w in s.agents.values():
-            if not _free(s, w):
+            if not _free(s, w, job_wakeup=True):
                 continue
             waiting = [j for j in s.jobs.values() if j.agent == w.id and j.state in (JobState.ENDED, JobState.LOST)
                        and not (j.woke or j.stopped_by_user or j.fallback_sent)]

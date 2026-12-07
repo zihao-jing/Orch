@@ -219,7 +219,7 @@
       }
       if (batch) return reply; // The batch reports progress and refreshes the board once.
       if (reply.queued) toast("Sent to the Orch that runs this project.");
-      else if (reply.shown) toast(reply.shown); else if (reply.ok === false) toast(reply.error || "That did not work.");
+      else if (reply.shown) toast(reply.shown); else if (reply.ok === false) toast(reply.error || reply.data?.why || "That did not work.");
       if (reply.ok && !reply.queued && reply.confirmed && S && !old && S.run.id === reply.confirmed.run) {
         const receipt = {...reply.confirmed, agent: body.agent};
         if (receipt.at >= S.now) {
@@ -329,10 +329,10 @@
   const ROLE = { manager: "Manager", critic: "Critic", worker: "Worker", monitor: "Monitor" };
 
   // the manager, then each worker with its own critic right after it (docs/pairs.md), then the monitor
-  function agentList() {
+  function agentList(registry = agents()) {
     const rank = { manager: 0, worker: 1, critic: 1, monitor: 3 };
-    const key = a => (a.role === "critic" ? L.pairOf(a, agents()) || "~" + a.id : a.id);
-    return Object.values(agents()).filter(a => a.lifecycle !== "deleted" && a.role !== "auditor")
+    const key = a => (a.role === "critic" ? L.pairOf(a, registry) || "~" + a.id : a.id);
+    return Object.values(registry).filter(a => a.lifecycle !== "deleted" && a.role !== "auditor")
       .sort((x, y) => ((rank[x.role] ?? 9) - (rank[y.role] ?? 9))
         || key(x).localeCompare(key(y), undefined, { numeric: true })
         || ((x.role === "critic") - (y.role === "critic")));
@@ -484,18 +484,32 @@
   let teamFolded = store.get("orch-team-folded") === "1";
   function agentSummaryState(a) {
     const switching = L.switchStatus(a, S);
+    if (a.status === "closed") return "Closed";
+    if (a.stopped_by_user) return "Stopped";
+    if (a.retry?.repair_stage === "probe" && !switching) return "Testing repaired connection";
+    if (a.retry?.repair_stage === "session" && a.status !== "writing" && !switching) return "Waiting for saved session";
+    if (a.status === "writing" && a.actual_model && (!switching || a.switch?.step === "confirming"))
+      return "Writing";
     if (switching) return switching;
     if (a.status === "failed") return "Failed";
     if (a.status === "writing") return "Writing";
-    if (a.status === "waiting_job") return "Job running";
-    if (a.status === "closed") return "Closed";
-    return "Idle";
+    if (a.retry?.cli_resume && !a.proc)
+      return a.jobs?.length ? "Resuming saved CLI session · job running" : "Resuming saved CLI session";
+    if (a.status === "waiting_job") return "Waiting for job";
+    if (a.retry?.cli_resume && a.proc && a.waiting) return "Waiting for saved session reply";
+    if (a.retry && !a.retry.cli_resume) return a.retry.awaiting_reply ? "Waiting for reply" : "Waiting to retry";
+    if (a.holds?.includes("turn")) return "Compacting";
+    return a.compacted_at ? "Compacted" : "Idle";
+  }
+  function activityTime(a) {
+    if (a.holds?.includes("turn") && a.status === "idle") return 0;
+    return Math.max(a.compacted_at || 0, a.last_output || a.writing_since || 0);
   }
   function activityAge(at, now) {
     return now - at < 60 ? L.duration(now - at) + " ago" : L.ago(at, now);
   }
   function lastActivity(a) {
-    const at = a.last_output || a.writing_since;
+    const at = activityTime(a);
     return at ? h("span", { class: "agent-last-active", data: { ago: at }, title: "Last activity" },
       activityAge(at, nowSrv())) : null;
   }
@@ -530,8 +544,12 @@
     return "Last reported by CLI: " + a.actual_model +
       (selected && a.actual_model !== selected && a.actual_model !== a.choice?.model ? " · Selected model: " + selected : "");
   }
+  function retryNowButton(a) {
+    return h("button", { type: "button", class: "sm", on: {
+      click: act("RetryAgent", { agent: a.id, retry_until: a.retry.until }) } }, "Retry now");
+  }
   function agentCard(a) {
-    const name = nm(a.id), role = ROLE[a.role] || "", status = L.STATUS[a.status] || "", model = agentModel(a);
+    const name = nm(a.id), role = ROLE[a.role] || "", status = agentSummaryState(a), model = agentModel(a);
     const jobs = activeJobs(a.id), job = jobs[jobs.length - 1];
     const opened = openAgents.has(a.id), panelId = "agent-summary-" + a.id;
     const panel = h("div", { class: "agent-body", id: panelId });
@@ -549,7 +567,7 @@
         agentStatusDot(a, jobs),
         h("span", { class: "agent-name" }, name),
         !name.toLowerCase().startsWith(role.toLowerCase()) ? h("span", { class: "agent-role" }, role) : null,
-        h("span", { class: "agent-state", title: agentSummaryState(a) }, agentSummaryState(a), lastActivity(a)),
+        h("span", { class: "agent-state", title: status }, status, lastActivity(a)),
         a.waiting ? h("span", { class: "agent-count", title: a.waiting + " message(s) wait for " + name }, String(a.waiting)) : null);
     const tags = L.agentTags(a, S), assignment = assignmentText(a);
     panel.append(h("div", { class: "agent-meta" },
@@ -562,6 +580,9 @@
     panel.append(agentActions(a));
     return h("div", { class: "agent status-row-" + a.status + (a.status === "closed" ? " closed" : "") },
       fold,
+      a.can_retry_now ? h("div", { class: "agent-retry" }, retryNowButton(a)) : null,
+      a.queued_model ? h("div", { class: "agent-job-preview" },
+        (a.queued_model.model || a.queued_model.label) + " queued after the current turn") : null,
       job ? h("div", { class: "agent-job-preview" }, h("span", { class: "label" }, jobs.length === 1 ? "Job" : jobs.length + " jobs"),
         h("span", { class: "job-preview" }, job.command || job.label || job.id)) : null,
       h("button", { type: "button", class: "icon agent-details-button", title: "Open " + name + " details",
@@ -569,11 +590,11 @@
       panel);
   }
   function agentDetails(a, assignment, jobs, refresh, close) {
-    const t = nowSrv(), status = L.switchStatus(a, S) || L.STATUS[a.status] || "", model = agentModel(a);
+    const t = nowSrv(), status = agentSummaryState(a), model = agentModel(a);
     const body = h("div");
     body.append(h("div", { class: "agent-meta" },
       model ? h("span", { class: "model-name" }, modelDescription(a)) : null,
-      h("span", { class: "agent-when" }, status, (a.last_output || a.writing_since) ? [" · ", lastActivity(a)] : null)));
+      h("span", { class: "agent-when" }, status, activityTime(a) ? [" · ", lastActivity(a)] : null)));
     const tags = L.agentTags(a, S);
     if (tags.length) body.append(h("div", { class: "agent-line tags" }, tags.join(" · ")));
     if (assignment) body.append(h("div", { class: "agent-line assignment" },
@@ -592,6 +613,15 @@
       !j.command && j.label && j.label.length >= 160 ?
         h("p", { class: "detail-hint" }, "This job has only a saved preview; the original command may be longer.") : null)));
     add(body, listMore(jobKey, shownJobs.remaining, refresh));
+    if (a.model_history?.length) {
+      body.append(h("h4", {}, "Model history"));
+      for (const change of [...a.model_history].reverse()) {
+        const reason = change.returned ? "Returned to primary" : { backup: "Fallback", user: "Selected", return: "Returned to primary",
+          session_lost: "Reopened" }[change.reason] || change.reason;
+        body.append(h("p", { class: "detail-hint" }, new Date(change.at * 1000).toLocaleString() +
+          " · " + reason + " · " + change.model + (change.detail ? " · " + change.detail : "")));
+      }
+    }
     body.append(agentActions(a, close));
     return body;
   }
@@ -600,16 +630,28 @@
     if (a.status === "failed") controls.append(h("button", { type: "button", class: "link", disabled: !a.can_retry,
       title: a.can_retry ? "Retry the interrupted work on the selected model" : "This agent is not waiting for a manual retry",
       on: { click: act("RetryAgent", { agent: a.id }) } }, "Retry"));
+    if (a.sessions && a.retry && !a.switch && !a.choice?.name && !a.retry.repair_stage &&
+        ["transient", "other"].includes(a.retry.error) && a.lifecycle === "open")
+      controls.append(h("button", { type: "button", class: "link", on: {
+        click: act("RetryAgent", { agent: a.id, repaired: true }) } }, "Test repaired connection"));
     if (a.role !== "monitor" && a.lifecycle === "open") controls.append(h("button", { type: "button", class: "link", title: "Talk to " + name,
       on: { click: () => close ? close("talk") : openTalk(a.id) } }, "Talk"));
     controls.append(h("button", { type: "button", class: "link", title: "Choose the model for " + name,
       on: { click: () => close ? close("model") : openModel(a.id) } }, "Model"));
+    if (close) {  // only the details dialog supplies a close callback
+      const reason = a.compact_unavailable ?? "Available after the controller is updated.";
+      controls.append(h("button", { type: "button", class: "link", disabled: !!reason,
+        title: reason || "Summarize this agent’s context in its current session", on: { click: async ev => {
+          const reply = await cmd("CompactWorker", { agent: a.id }, ev.currentTarget);
+          if (reply?.ok && !reply.queued) toast("Context compaction started for " + name + ".");
+        } } }, "Compact"));
+    }
     if (a.role !== "monitor" && a.lifecycle === "open") controls.append(terminalLink(a));
     if (a.role === "worker") L.workerActions(a).forEach(type => controls.append(h("button", { type: "button",
       class: type === "WorkerDelete" ? "link danger-link" : "link",
       title: { WorkerClose: "Close this worker and keep its session", WorkerReopen: "Reopen this worker in its saved session", WorkerDelete: "Permanently remove this worker from the team" }[type],
       on: { click: ev => workerAct(type, a, ev.currentTarget) } },
-      { WorkerClose: "Close worker", WorkerReopen: "Reopen worker", WorkerDelete: "Delete worker" }[type])));
+      { WorkerClose: "Close", WorkerReopen: "Reopen worker", WorkerDelete: "Delete" }[type])));
     if (a.lifecycle === "open") controls.append(a.stopped_by_user
       ? h("button", { type: "button", class: "link", title: "Resume this agent in its saved session", on: { click: act("StartAgents", { agents: [a.id] }) } }, "Start")
       : h("button", { type: "button", class: "link danger-link", title: "Stop this agent and its jobs", on: { click: act("StopAgents", { agents: [a.id] }) } }, "Stop"));
@@ -629,7 +671,7 @@
     if (result === "model") openModel(id);
   }
   function railDot(a) {
-    const at = a.last_output || a.writing_since;
+    const at = activityTime(a);
     const name = nm(a.id), st = agentSummaryState(a) + (at ? " · " + activityAge(at, nowSrv()) : "");
     return h("button", { type: "button", class: "rail-agent", title: name + ": " + st, "aria-label": name + ": " + st,
       "aria-haspopup": "dialog", on: { click: () => openAgent(a.id) } },
@@ -666,6 +708,19 @@
     $("team")._sig = null;
     renderTeam();
   }
+  function teamCards(list, registry, card) {
+    const rows = [];
+    for (let i = 0; i < list.length; i++) {
+      const worker = list[i], critic = list[i + 1];
+      if (worker.role === "worker" && critic?.role === "critic" && L.pairOf(worker, registry) === critic.id) {
+        rows.push(h("div", { class: "team-pair", role: "group",
+          "aria-label": L.agentName(registry, worker.id) + " and " + L.agentName(registry, critic.id) },
+          card(worker), card(critic)));
+        i++;
+      } else rows.push(card(worker));
+    }
+    return rows;
+  }
   function renderTeam() {
     const list = agentList(), t = Math.floor(nowSrv() / 60);
     $("workspace").classList.toggle("team-folded", teamFolded);
@@ -676,7 +731,7 @@
     fb.setAttribute("aria-label", fb.title);
     fb.textContent = teamFolded ? "‹" : "›";
     const sig = JSON.stringify([teamFolded, list, S.jobs, t, teamFolded ? [] : list.map(a => [assignmentText(a), L.agentTags(a, S)])]);
-    paint($("team"), sig, () => teamFolded ? list.map(railDot) : list.map(agentCard));
+    paint($("team"), sig, () => teamCards(list, agents(), teamFolded ? railDot : agentCard));
     if (!list.length) $("team").textContent = "No agents yet.";
   }
 
@@ -803,12 +858,13 @@
       if (!reply || reply.turn !== turn.id) {
         if (writing.has(a.id)) finishWriting(writing.get(a.id));
         reply = { id: "writing:" + turn.id, turn: turn.id, sender: a.id, created: turn.started || a.writing_since,
-          chunks: new Map(), tools: new Map(), toolLines: [], body: "",
-          timelineView: { open: true, inputOpen: true }, talkView: { open: true, inputOpen: true } };
+          chunks: new Map(), tools: new Map(), toolLines: [], blocks: [], body: "",
+          timelineView: { open: true }, talkView: { open: true } };
         turnActivity.set(a.id, reply);
       }
       if (a.status === "writing" && turn.status === "running" && !reply.delivered) {
         writing.set(a.id, reply);
+        if (a.last_output > turn.started) foldInputOnActivity(reply);
         if (reply.input === undefined) loadWritingInput(reply);
         if (reconnect || !reply.loaded) loadWritingEvents(reply);
       } else if (writing.has(a.id)) {
@@ -871,14 +927,22 @@
         const args = JSON.parse(call.slice(split + 1));
         if (args && typeof args === "object") {
           const name = call.slice(0, split);
-          const fields = args.command || [args.pattern || args.query, args.filePath || args.file_path || args.path || args.url].filter(Boolean).join(" · ");
+          const fields = args.command || args.cmd || args.CommandLine || [args.pattern || args.query, args.filePath || args.file_path || args.path || args.url].filter(Boolean).join(" · ");
           const what = fields || (Object.keys(args).length ? JSON.stringify(args) : "");
           line = what ? name + ": " + what : label || name;
         }
       } catch (e) { /* a multiline command has no JSON arguments to decode */ }
     }
-    line = line.replace(/\s+/g, " ").trim();
+    line = String(line).replace(/\r\n?/g, "\n").trim();
     return line.length > 2000 ? line.slice(0, 2000) + "…" : line;
+  }
+
+  function foldInputOnActivity(reply) {
+    if (reply.hasActivity) return;
+    reply.hasActivity = true;
+    for (const view of [reply.timelineView, reply.talkView]) {
+      if (view.inputSection) view.inputSection.open = false;
+    }
   }
 
   function addWritingEvents(reply, items) {
@@ -887,7 +951,7 @@
     for (const item of items) {
       if (item.turn !== reply.turn || !Number.isInteger(item.n)) continue;
       if (item.k === "text" && !reply.chunks.has(item.n)) {
-        reply.chunks.set(item.n, item.s);
+        reply.chunks.set(item.n, item);
         textChanged = true;
       } else if (item.k === "tool") {
         const id = item.tool_id ? "id:" + item.tool_id : item.n, prev = reply.tools.get(id);
@@ -901,9 +965,27 @@
       }
     }
     if (!textChanged && !toolsChanged) return;
-    if (textChanged) {
-      reply.body = [...reply.chunks].sort((a, b) => a[0] - b[0]).map(x => x[1]).join("");
+    foldInputOnActivity(reply);
+    const toolStarts = [...reply.tools.values()].map(tool => ({n: tool.first, k: "tool"}));
+    const events = [...reply.chunks.values(), ...toolStarts].sort((a, b) => a.n - b.n);
+    const blocks = [];
+    let previous, afterTool = false;
+    for (const event of events) {
+      if (event.k === "tool") {
+        afterTool = true;
+        continue;
+      }
+      if (!event.s) continue;
+      // Older recordings have no block IDs. A tool call separates their output sections.
+      const separate = previous && (event.block_id && previous.block_id
+        ? event.block_id !== previous.block_id : afterTool);
+      if (!previous || separate) blocks.push(event.s);
+      else blocks[blocks.length - 1] += event.s;
+      previous = event;
+      afterTool = false;
     }
+    reply.blocks = blocks;
+    reply.body = blocks.join("\n\n");
     if (toolsChanged) {
       reply.toolLines = [...reply.tools.values()].sort((a, b) => a.first - b.first).map(x => writingToolLine(x.label, x.call));
     }
@@ -943,7 +1025,7 @@
         renderedTools = reply.toolLines;
       }
       if (row.open && rendered !== reply.body) {
-        body.replaceChildren(reply.body ? md(reply.body) : h("p", { class: "empty" }, "Waiting for text…"));
+        body.replaceChildren(...(reply.blocks.length ? reply.blocks.map(md) : [h("p", { class: "empty" }, "Waiting for text…")]));
         rendered = reply.body;
       }
     };
@@ -955,12 +1037,12 @@
   function writingInput(reply, view) {
     const body = h("div");
     const section = h("details", { class: "writing-input" }, h("summary", {}, "Input"), body);
-    section.open = view.inputOpen;
+    section.open = view.inputSection?.open ?? !reply.hasActivity;
+    view.inputSection = section;
     view.paintInput = () => {
       const empty = reply.input === undefined ? "Loading input…" : "No input was recorded for this turn.";
       body.replaceChildren(reply.input ? h("pre", {}, reply.input) : h("p", { class: "empty" }, empty));
     };
-    section.addEventListener("toggle", () => { view.inputOpen = section.open; });
     view.paintInput();
     return section;
   }
@@ -1066,7 +1148,6 @@
   }
 
   function patchRows(box, list, build, signature) {
-    if (!list.length) { paint(box, "empty", () => h("p", { class: "empty" }, "No messages match.")); return; }
     box._sig = null;
     const previous = new Map(Array.from(box.children).map(e => [e.dataset.message, e]));
     list.forEach((m, i) => {
@@ -1464,40 +1545,66 @@
       const k = "model:" + id + ":", cat = S.catalog || [];
       const current = agentModel(a);
       const matches = c => [c.model, [c.provider, c.model].filter(Boolean).join("/")].includes(current);
-      const confirmed = !a.actual_model || matches(a.choice);
-      const active = confirmed ? a.choice : cat.find(c => c.backend === a.choice.backend && matches(c));
-      const body = [h("p", {}, h("b", {}, "Current model "), h("span", { title: current }, current))];
+      const queueOnly = a.switch && (["opening", "confirming"].includes(a.switch.step) ||
+        a.switch.step === "handover" && a.switch.handover_by !== a.id);
+      const selected = queueOnly && a.actual_model && matches(a.switch.target) ? a.switch.target : a.choice;
+      const confirmed = !a.actual_model || matches(selected);
+      const body = [h("p", {}, h("b", {}, "Selected model "), selectedModel(a))];
+      if (a.can_retry_now) body.push(retryNowButton(a));
+      if (a.actual_model && !matches(a.choice))
+        body.push(h("p", {}, h("b", {}, "CLI reports "), a.actual_model));
+      const preferred = a.choices?.[0];
+      if (preferred && (preferred.model_id !== a.choice.model_id || a.choice.name))
+        body.push(h("p", {}, "Preferred model: " + (preferred.model || preferred.label)));
       if (a.switch) {
         const status = L.switchStatus(a, S);
         body.push(h("div", { class: "banner note switch-note" }, h("div", { class: "t" }, status + ": " + (a.switch.target.label || "the new model") +
           (a.switch.error ? " · " + a.switch.error : "")),
           a.switch.step === "pending" && !a.switch.forced ? h("button", { type: "button", class: "sm", on: { click: act("ForceSwitch", { agent: id }) } }, "Switch now") : null));
       }
+      if (a.queued_model) body.push(h("p", {}, "Queued after this turn: " + (a.queued_model.model || a.queued_model.label),
+        " ", h("button", { type: "button", class: "sm", on: { click: act("ChooseModel", { agent: id, cancel_queued: true }) } },
+          "Cancel queued switch")));
       if (cat.length) {
-        const msel = draftSelect(k + "model", cat.map(m => [m.id, m.label || m.model]), active?.model_id || active?.id || "");
+        const target = a.queued_model || selected;
+        const candidates = cat.filter(m => m.backend === target.backend && m.model === target.model &&
+          (m.provider || "") === (target.provider || ""));
+        const defaultId = target.model_id || (candidates.length === 1 ? candidates[0].id : "");
+        const options = [["", "Choose a model"], ...cat.map(m => [m.id, m.label || m.model])];
+        const msel = draftSelect(k + "model", options, defaultId);
         const effWrap = h("div", { class: "field" });
+        const submit = h("button", { type: "button", class: "pri", on: { click: async ev => {
+          if (!msel.value) return;
+          const r = await cmd("ChooseModel", {agent: id, model_id: msel.value,
+            effort: effWrap.querySelector("select")?.value || "", force: !queueOnly && !!drafts[k + "force"]}, ev.currentTarget);
+          if (r?.ok) {
+            ["model", "effort", "force"].forEach(x => delete drafts[k + x]);
+            saveDrafts(); refresh();
+          }
+        } } }, queueOnly ? (a.queued_model ? "Replace queued switch" : "Queue switch") : "Switch");
         const fillEff = () => {
+          submit.disabled = !msel.value;
           const ef = L.efforts(cat, msel.value);
-          effWrap.replaceChildren(...flat(ef.length ? [h("label", {}, "Effort"), draftSelect(k + "effort", ef.map(e => [e, e]), a.choice.effort || (cat.find(m => m.id === msel.value) || {}).default_effort)] : []));
+          const effort = (msel.value === defaultId && target.effort) || cat.find(m => m.id === msel.value)?.default_effort;
+          effWrap.replaceChildren(...flat(ef.length ? [h("label", {}, "Effort"), draftSelect(k + "effort", ef.map(e => [e, e]), effort)] : []));
         };
         msel.addEventListener("change", () => { delete drafts[k + "effort"]; fillEff(); });
         fillEff();
         body.push(h("div", { class: "field" }, h("label", {}, "Switch to"), msel), effWrap,
-          h("div", { class: "field" }, draftCheck(k + "force", "Switch now (current work and jobs stop)")),
-          h("button", { type: "button", class: "pri", on: { click: async ev => { const r = await cmd("ChooseModel", { agent: id, model_id: msel.value, effort: (effWrap.querySelector("select") || {}).value || "", force: !!drafts[k + "force"] }, ev.currentTarget); if (r && r.ok) { ["model", "effort", "force"].forEach(x => delete drafts[k + x]); saveDrafts(); refresh(); } } } }, "Switch"));
+          queueOnly ? null : h("div", { class: "field" }, draftCheck(k + "force", "Switch now (current work and jobs stop)")), submit);
       } else body.push(h("p", { class: "mute" }, "No models are listed yet."));
       if (a.choices.length > 1 || a.choice.name) {
         body.push(h("h3", { style: "margin-top:14px" }, "Backups"));
         const activeOption = confirmed ? a.choices.find(c =>
-          ["backend", "provider", "model", "effort", "name"].every(key => (c[key] || "") === (a.choice[key] || ""))) :
-          a.choices.find(c => c.backend === a.choice.backend && matches(c));
+          ["backend", "provider", "model", "effort", "name"].every(key => (c[key] || "") === (selected[key] || ""))) :
+          a.choices.find(c => c.backend === selected.backend && matches(c));
         a.choices.forEach(c => {
           const cur = c === activeOption;
           const name = c.label || L.shortModel(c.model), source = [c.backend, c.provider].filter(Boolean).join(" / ");
           body.push(h("div", { class: "opt" + (cur ? " cur" : "") },
             h("span", { class: "grow", title: c.model }, c.name ? name : "Main · " + name, source ? h("small", { class: "mute model-source" }, source) : null),
-            cur ? h("span", { class: "mute small" }, "in use") :
-            h("button", { type: "button", class: "sm", on: { click: ev => cmd("ChooseModel", { agent: id, backup: c.name || "", model_id: "", force: !!drafts[k + "force"] }, ev.currentTarget) } }, "Use")));
+            cur && !(queueOnly && !matches(a.switch.target)) ? h("span", { class: "mute small" }, a.actual_model ? "in use" : "selected") :
+            h("button", { type: "button", class: "sm", on: { click: ev => cmd("ChooseModel", { agent: id, backup: c.name || "", model_id: "", force: !queueOnly && !!drafts[k + "force"] }, ev.currentTarget) } }, queueOnly ? "Queue" : "Use")));
         });
       }
       return body;
@@ -1604,13 +1711,14 @@
     $("title").textContent = r.project || "Earlier run";
     $("runstate").textContent = "Read only";
     const snapshotAgents = j.agents && !Array.isArray(j.agents);
-    const team = snapshotAgents ? Object.values(j.agents) : (j.agents || []);
+    const team = snapshotAgents ? agentList(j.agents) : (j.agents || []);
     const items = j.messages ? Object.values(j.messages).sort((a, b) => (a.ended || a.created) - (b.ended || b.created) || a.seq - b.seq) :
       (j.tl_items || []).concat((j.chat || []).map(c => ({ ts: c.ts, from: c.role === "human" ? "You" : (c.who || c.role), to: "", text: c.text })))
         .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
-    paint($("team"), "old" + r.id, () => team.map(a => h("div", { class: "agent" },
+    const archivedCard = a => h("div", { class: "agent" },
       h("h3", {}, snapshotAgents ? L.agentName(j.agents, a.id) : L.plainName(a.called || a.name)),
-      h("span", { class: "mute small" }, ROLE[a.role === "verifier" ? "critic" : a.role] || a.role || ""))));
+      h("span", { class: "mute small" }, ROLE[a.role === "verifier" ? "critic" : a.role] || a.role || ""));
+    paint($("team"), "old" + r.id, () => snapshotAgents ? teamCards(team, j.agents, archivedCard) : team.map(archivedCard));
     paint($("progress"), "old" + r.id, () => (j.milestones || j.tl_groups || []).map(g => h("div", { class: "line" }, g.title || g.label || g.key)));
     const paged = j.remaining !== undefined && !!j.messages;
     const { rows, remaining } = paged ? {rows: items.slice(), remaining: j.remaining} : L.latest(items, listLimit("old-messages"));
@@ -1629,7 +1737,7 @@
           Object.assign(j.messages, page.messages); j.remaining = page.remaining; renderOld(j, r);
         } catch (e) { toast("Could not load older messages."); } finally { busy(btn, false); }
       }}}, "Show more") : listMore("old-messages", remaining, () => renderOld(j, r)),
-    ] : h("p", { class: "empty" }, "Nothing recorded."));
+    ] : []);
   }
 
   // ------------------------------------------------------------------------------------------------ wiring

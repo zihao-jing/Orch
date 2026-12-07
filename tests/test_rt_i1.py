@@ -174,6 +174,21 @@ class TestEnd(unittest.TestCase):
 
 
 class TestTerminalAndMilestones(unittest.TestCase):
+    def test_terminal_exit_closes_only_its_own_empty_discussion(self):
+        d = Discussion("critic", started=T0, by_terminal=True)
+        s = snapshot(d)
+        read = event(TerminalRead, s, "critic", opened=T0)
+        self.assertEqual(decide(module(), s, read), [SetDiscussion("critic", None)])
+        for other in [replace(read, opened=None), replace(read, opened=T0 + 1),
+                      replace(read, said=(Said(USER, "Review this", T0),))]:
+            self.assertEqual(decide(module(), s, other), [])
+        for existing in [replace(d, by_terminal=False), replace(d, phase=DiscussionPhase.APPLYING),
+                         replace(d, milestone_change=True)]:
+            self.assertEqual(decide(module(), snapshot(existing), read), [])
+        for m in [message("u", "critic", USER, created=T0, discussion_chat=True),
+                  message("d", "manager", "critic", holds=["draft"])]:
+            self.assertEqual(decide(module(), snapshot(d, m), read), [])
+
     def test_TERM_2_a_terminal_on_the_manager_or_critic_starts_a_discussion(self):
         s = snapshot()
         prior = [OpenTerminal(Terminal("critic", T0), "c1")]

@@ -46,6 +46,8 @@ class _Module:
             return self.finish(snap, event)
         if isinstance(event, C.TerminalOpen):
             return self.terminal(snap, event, prior)
+        if isinstance(event, C.TerminalRead):
+            return self.terminal_read(snap, event)
         if isinstance(event, C.ChangeMilestones):
             return self.change(snap, event, prior)
         if isinstance(event, C.TurnEnded):
@@ -105,11 +107,21 @@ class _Module:
     def terminal(self, snap: Snapshot, ev: C.TerminalOpen, prior: Sequence[C.Action]) -> List[C.Action]:
         """TERM-2: a terminal on the manager or critic starts a discussion."""
         a = snap.agents.get(ev.agent)
-        opened = any(isinstance(x, C.OpenTerminal) and x.terminal.agent == ev.agent for x in prior)
+        opened = next((x.terminal for x in prior if isinstance(x, C.OpenTerminal) and x.terminal.agent == ev.agent), None)
         if not (opened and a and a.role in ROLES) or ev.agent in snap.discussions:
             return []
-        return [C.SetDiscussion(a.id, Discussion(a.id, started=snap.now, by_terminal=True,
+        return [C.SetDiscussion(a.id, Discussion(a.id, started=opened.opened, by_terminal=True,
                                                  milestone_change=_asked_change(snap, a.id)))]
+
+    def terminal_read(self, snap: Snapshot, ev: C.TerminalRead) -> List[C.Action]:
+        d = snap.discussions.get(ev.agent)
+        if (not d or not d.by_terminal or d.phase != P.OPEN or ev.opened != d.started
+                or ev.said or d.milestone_change or _drafts(snap, ev.agent)):
+            return []
+        if any(m.recipient == ev.agent and m.discussion_chat and m.created >= d.started
+               for m in snap.messages.values()):
+            return []
+        return [C.SetDiscussion(ev.agent, None)]
 
     def change(self, snap: Snapshot, ev: C.ChangeMilestones, prior: Sequence[C.Action]) -> List[C.Action]:
         """MS-11: the user asked for a milestone change while a discussion with the manager is open (also one being

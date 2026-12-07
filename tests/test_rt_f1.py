@@ -134,14 +134,18 @@ class TestChoose(unittest.TestCase):
             acts = decide(module(SETTINGS), s, event(ChooseModel, s, "worker-1", **kw))
             self.assertEqual(assert_has(self, acts, CommandReply, ok=False).text.values["why"], Refusal.UNKNOWN)
 
-    def test_MOD_6_pending_while_busy_and_refused_once_opening(self):
+    def test_MOD_6_pending_while_busy_and_queued_once_opening(self):
         s = _snap()
         s.jobs["worker-1/j1"] = job()
         acts = decide(module(SETTINGS), s, event(ChooseModel, s, "worker-1", model_id="gpt"))
         self.assertEqual(assert_has(self, acts, CommandReply).text.key, TextKey.SWITCH_PENDING)
         s.agents["worker-1"].switch = Switch("worker-1", s.agents["worker-1"].choices[1], step=SwitchStep.OPENING)
         acts = decide(module(SETTINGS), s, event(ChooseModel, s, "worker-1", model_id="gpt"))
-        self.assertEqual(assert_has(self, acts, CommandReply).text.values["why"], Refusal.SWITCHING)
+        self.assertEqual(assert_has(self, acts, QueueModel).target.model_id, "gpt")
+        self.assertTrue(assert_has(self, acts, CommandReply).data["queued"])
+        assert_none(self, acts, StartSwitch)
+        acts = decide(module(SETTINGS), s, event(ChooseModel, s, "worker-1", cancel_queued=True))
+        self.assertIsNone(assert_has(self, acts, QueueModel).target)
 
     def test_MOD_6_force_asks_first(self):
         s = _snap()

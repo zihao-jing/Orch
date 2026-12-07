@@ -200,6 +200,9 @@ def handle(conn, method, p):
         if tid not in THREADS:
             raise Error(f"no rollout found for thread id {tid}")
         th = THREADS[tid]
+        if method == "thread/read":
+            return {"thread": {"id": tid, "model": th["params"].get("model") or "fake-model",
+                               "status": {"type": "active" if active_turn(tid) else "idle"}, "reasoningEffort": "low"}}
         if method == "thread/resume":
             th["subs"].add(conn)
             return {"thread": {"id": tid}, "model": "fake-model", "reasoningEffort": "low", "status": {"type": "idle"}}

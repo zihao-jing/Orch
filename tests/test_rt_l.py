@@ -51,6 +51,40 @@ class EngineTest(unittest.TestCase):
     def chat(self, engine, id, agent="worker-1"):
         return engine.submit(C.Chat(agent, self.clock.now(), id, text=id))
 
+    def test_compact_worker_command(self):
+        cli, worker = self.cli()
+        engine = self.engine([worker])
+        cli.script(Reply("Ready", after=0))
+        self.chat(engine, "initial work")
+        engine.step()
+        adapter = engine.adapters[worker.id]
+        session = cli.session_id
+        command = C.CompactWorker(worker.id, self.clock.now(), "compact-click")
+        with patch.object(adapter, "compact", wraps=adapter.compact) as compact:
+            self.assertTrue(engine.submit_dashboard(command)["ok"])
+            self.assertTrue(engine.submit_dashboard(command)["ok"])
+            self.assertFalse(engine.submit_dashboard(replace(command, id="during-compact"))["ok"])
+            compact.assert_called_once()
+            pending = engine.state(dashboard=True)["agents"][worker.id]
+            self.assertIn("turn", pending["holds"])
+            self.assertFalse(pending["compacted_at"])
+        engine.step()
+        completed = engine.state(dashboard=True)["agents"][worker.id]
+        self.assertNotIn("turn", completed["holds"])
+        self.assertEqual(completed["compacted_at"], self.clock.now())
+        self.assertEqual(engine.state()["agents"][worker.id]["compact_unavailable"], "")
+        with patch.object(adapter, "compact", return_value=False):
+            self.assertFalse(engine.submit_dashboard(replace(command, id="declined"))["ok"])
+        self.assertFalse(engine.state(dashboard=True)["agents"][worker.id]["compacted_at"])
+        self.assertEqual(cli.session_id, session)
+        self.assertEqual(engine.state()["agents"][worker.id]["compact_unavailable"], "")
+        cli.script(Reply("Working", after=5))
+        self.chat(engine, "work")
+        engine.step()
+        with patch.object(adapter, "compact") as compact:
+            self.assertFalse(engine.submit_dashboard(replace(command, id="busy-worker"))["ok"])
+            compact.assert_not_called()
+
     def test_MOD_1_a_started_orch_lists_the_models_of_its_settings(self):
         engine = self.engine([agent("worker-1")], list_models=False,
                              models={"gpt": {"backend": "codex", "backend_options": {"model": "gpt-5.5", "effort": "high"}}})

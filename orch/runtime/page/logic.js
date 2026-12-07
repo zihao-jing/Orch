@@ -192,6 +192,8 @@
   function switchStatus(a, snap) {
     const sw = a.switch;
     if (!sw) return "";
+    if (sw.step === "confirming" && sw.new_session === false)
+      return "Session reopened · awaiting confirmation";
     if (sw.step !== "pending") return ({testing: "Testing new model", handover: "Handing over context",
       opening: "Opening model session", confirming: "Confirming new model"})[sw.step] || "";
     if (a.stopped_by_user || (a.holds || []).includes("stopped")) return "Switch waiting for agent to resume";
@@ -226,10 +228,21 @@
 
   function agentTags(a, snap) {
     const t = [];
-    const pair = snap ? pairOf(a, snap.agents) : "";
-    if (pair) t.push(a.role === "critic" ? "reviews " + agentName(snap.agents, pair) : "reviewed by " + agentName(snap.agents, pair));
     if (a.stopped_by_user) t.push("stopped by you");
-    if (a.retry) t.push("trying again" + (a.retry.until ? " at " + clock(a.retry.until) : ""));
+    const preferred = a.choices?.[0];
+    if (preferred && (a.choice?.name || a.switch?.reason === "backup" || a.queued_model))
+      t.push("Preferred model: " + (preferred.model || preferred.label));
+    const last = a.model_history?.[a.model_history.length - 1];
+    if (last?.reason === "backup") t.push(["Fallback at " + clock(last.at), last.detail].filter(Boolean).join(" · "));
+    const retry = a.retry;
+    if (retry?.cli_resume && !a.proc) t.push([retry.why, "Reopening saved session on " +
+      (a.choice?.model || a.choice?.label || "the selected model"), retry.attempt ? "Next try at " + clock(retry.until) : ""].filter(Boolean).join(" · "));
+    else if (retry?.cli_resume && a.proc) t.push("Saved CLI session reopened");
+    else if (retry?.repair_stage === "probe") t.push("Testing the repaired connection");
+    else if (retry?.repair_stage === "verified") t.push("Connection test passed · waiting for the saved session to be idle");
+    else if (retry?.repair_stage === "session") t.push("Connection test passed · waiting for the saved session to reply");
+    else if (retry?.until || retry?.why) t.push([retry.why === "no_answer" ? "No answer" : retry.why,
+      retry.until ? (retry.awaiting_reply ? "Waiting for reply until " : "Next retry at ") + clock(retry.until) : ""].filter(Boolean).join(" · "));
     if (snap && snap.terminals && snap.terminals[a.id]) t.push("terminal open");
     const discussion = snap && (snap.discussions || {})[a.id];
     if (discussion) {
@@ -345,7 +358,7 @@
     return /\|/.test(lines[i] || "") && TABLE_SEP.test(lines[i + 1] || "") && /\|/.test(lines[i + 1] || "");
   }
   function markdown(src) {
-    const L = String(src || "").replace(/\r/g, "").split("\n"), out = [];
+    const L = String(src || "").replace(/\r\n?/g, "\n").split("\n"), out = [];
     let i = 0;
     const LI = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
     while (i < L.length) {

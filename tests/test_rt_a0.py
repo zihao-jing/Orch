@@ -233,6 +233,23 @@ class TestContracts(unittest.TestCase):
         self.assertFalse(s.settled("worker-1"))
         self.assertEqual((s.status_of("critic"), s.status_of("worker-2")), ("failed", "closed"))
 
+    def test_compaction_availability_uses_session_state_for_every_role(self):
+        for role in C.Role:
+            a = agent(role.value, role=role)
+            s = snapshot(a)
+            self.assertEqual(C.public_state(s, dashboard=True)["agents"][a.id]["compact_unavailable"], "", role)
+            s.agents[a.id].proc = None
+            self.assertTrue(s.compact_unavailable(a.id), role)
+
+    def test_active_retry_displays_writing_with_a_previous_failure(self):
+        s = snapshot(agent("worker-1", failed_why="previous failure"), turn("worker-1"))
+        self.assertEqual(s.status_of("worker-1"), C.AgentStatus.WRITING)
+        s.agents["worker-1"].holds.append(C.HoldReason.SEND_FAILED)
+        self.assertEqual(s.status_of("worker-1"), C.AgentStatus.FAILED)
+        s.agents["worker-1"].holds.clear()
+        s.turns["worker-1"].status = C.TurnStatus.ERROR
+        self.assertEqual(s.status_of("worker-1"), C.AgentStatus.FAILED)
+
     def test_sendable(self):
         self.assertTrue(message("m", status="waiting").sendable)
         for kw in ({"sent_at": 5.0}, {"holds": [C.HoldReason.DRAFT]}, {"drop": C.DropReason.SILENT}, {"status": "delivered"}):

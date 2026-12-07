@@ -88,6 +88,17 @@ class TestManaged(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
 
+    def test_one_critic_per_worker_is_valid_and_no_critic_is_not(self):
+        # docs/pairs.md: several critics (critic-<worker>) are allowed; a managed team still needs one
+        pair = managed()
+        pair["agents"].append({"name": "critic-writer-2", "role": "verifier", "display_name": "Jordan 2",
+                               "backend_options": {}})
+        load_config(make_cfg(self.tmp, [pair]))  # must not raise
+        none = managed()
+        none["agents"] = [a for a in none["agents"] if a["role"] != "verifier"]
+        with self.assertRaises(ConfigError):
+            load_config(make_cfg(self.tmp, [none]))
+
 
     def test_a_system_process_whose_directory_cant_be_read_is_not_a_job(self):
         import os

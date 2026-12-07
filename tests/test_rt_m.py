@@ -57,7 +57,7 @@ class FakeEngine:
         self.raise_ctrl_c = False
         FakeEngine.instances.append(self)
 
-    def start(self, snap=None):
+    def start(self, snap=None, goal=""):
         self.started = True
         self.started_with = snap
         if snap is not None and not (self.run_dir / "state.json").is_file():

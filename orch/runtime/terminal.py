@@ -68,7 +68,8 @@ class _Module:
         if ends and jobs:
             out += [C.StopJob(j.id) for j in jobs]  # no notice to the critic: its reminder shows the worker's state
         out += [C.HoldAgent(a.id, HoldReason.TERMINAL),
-                C.OpenTerminal(C.Terminal(a.id, snap.now, shared=a.caps.shares_terminal), command_id=ev.id),
+                C.OpenTerminal(C.Terminal(a.id, min(ev.at or snap.now, snap.now), shared=a.caps.shares_terminal),
+                               command_id=ev.id),
                 C.CommandReply(ev.id)]
         return out
 

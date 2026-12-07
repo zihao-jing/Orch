@@ -22,7 +22,7 @@ import yaml
 
 from .. import config
 from .contracts import (Action, Adapter, Agent, AgentSpec, ChooseModel, Choice, Clock, CommandReply, ErrorClass, Event,
-                        Lifecycle, ModelInfo, ModelReported, ProcessExited, Refusal, SaveChoice, SmokeResult, Snapshot,
+                        Lifecycle, ModelInfo, ModelReported, ProcessExited, QueueModel, Refusal, SaveChoice, SmokeResult, Snapshot,
                         StartSwitch, Switch, SwitchReason, SwitchStep, TextKey, TextRef, TurnEnded, TurnStatus)
 
 # fixed levels of the CLIs that list none per model (docs/probes); Codex and OpenCode list them, Qwen has none (MOD-2)
@@ -40,6 +40,25 @@ SMOKE_WAIT = 180.0  # seconds
 
 
 # ------------------------------------------------------------------------------------------------ choices
+
+
+def codex_endpoint(env: Dict[str, str]) -> str:
+    """The configured provider and URL, used only as input to the connection fingerprint."""
+    try:
+        import tomllib
+    except ImportError:  # Python 3.9 and 3.10
+        import tomli as tomllib
+    home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with (home / "config.toml").open("rb") as f:
+            cfg = tomllib.load(f)
+    except (OSError, ValueError):
+        return ""
+    provider = cfg.get("model_provider", "openai")
+    providers = cfg.get("model_providers")
+    selected = providers.get(provider) if isinstance(providers, dict) and isinstance(provider, str) else None
+    endpoint = selected.get("base_url", "") if isinstance(selected, dict) else cfg.get("openai_base_url", "")
+    return f"{provider} {endpoint}"
 
 
 def choices(settings: Dict[str, Any], agent_yaml: Dict[str, Any]) -> List[Choice]:
@@ -179,27 +198,32 @@ class _Module:
             return _refuse(cmd, Refusal.UNKNOWN)
         if not a.is_open:
             return _refuse(cmd, Refusal.DELETED if a.lifecycle == Lifecycle.DELETED else Refusal.CLOSED)
+        if cmd.cancel_queued:
+            return [QueueModel(a.id), CommandReply(cmd.id)]
         target = self.target(snap, a, cmd)
         if target is None:
             return _refuse(cmd, Refusal.UNKNOWN)
         sw = a.switch
         if sw is not None and (sw.step in (SwitchStep.OPENING, SwitchStep.CONFIRMING)
                                or sw.step == SwitchStep.HANDOVER and sw.handover_by != a.id):
-            return _refuse(cmd, Refusal.SWITCHING)  # the new program is open already
+            # The in-flight session owns its first answer. A later choice is applied at a turn boundary.
+            queued = None if target.same(sw.target) else target
+            return [QueueModel(a.id, queued), CommandReply(cmd.id, data={"queued": queued is not None})]
+        clear = [QueueModel(a.id)] if a.queued_model else []
         new = a.sessions.get(target.session_key)
         s = Switch(a.id, target, SwitchReason.USER, cmd.force, created=snap.now, step_at=snap.now, command_id=cmd.id,
                    old=a.session, new=new, new_session=new is None and a.session is not None)
         if target.same(a.choice) and same_model(target, a.actual_model):
             if sw is None:
-                return _refuse(cmd, Refusal.ALREADY)
-            return [StartSwitch(s, cancel=True), CommandReply(cmd.id)]
+                return clear + [CommandReply(cmd.id)] if clear else _refuse(cmd, Refusal.ALREADY)
+            return clear + [StartSwitch(s, cancel=True), CommandReply(cmd.id)]
         if cmd.force and not cmd.confirmed:
             jobs = [j.label or j.id for j in snap.running_jobs(a.id)]
             return [CommandReply(cmd.id, False, TextRef(TextKey.ASK_FORCE_SWITCH, {
                 "agent": a.id, "jobs": jobs, "new_session": s.new_session}), ({"label": "force", "set": {"confirmed": True}},))]
         pending = None if cmd.force or snap.settled(a.id) else TextRef(
             TextKey.SWITCH_PENDING, {"agent": a.id, "choice": target.label})
-        return [StartSwitch(s), CommandReply(cmd.id, text=pending)]
+        return clear + [StartSwitch(s), CommandReply(cmd.id, text=pending)]
 
     def target(self, snap: Snapshot, a: Agent, cmd: ChooseModel) -> Optional[Choice]:
         if cmd.backup:
@@ -221,7 +245,8 @@ class _Module:
         """MOD-3: the user's choice passed its test. A backup is chosen for now only, so it is not saved."""
         a = snap.agents.get(ev.agent)
         sw = a.switch if a else None
-        if (not ev.ok or a is None or sw is None or sw.reason != SwitchReason.USER or sw.step != SwitchStep.TESTING
+        if (ev.repair_id or not ev.applies_to(sw) or not ev.ok or a is None or sw is None
+                or sw.reason != SwitchReason.USER or sw.step != SwitchStep.TESTING
                 or not ev.choice.same(sw.target) or sw.target.name or not sw.target.model_id
                 or (a.choices and a.choices[0].same(sw.target))):
             return []

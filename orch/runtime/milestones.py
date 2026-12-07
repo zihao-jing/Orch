@@ -464,7 +464,8 @@ class _Run:
     def upkeep(self) -> None:
         snap, m = self.snap, self.cur()
         if m is None:
-            if not self.ms and not self.open_gate(C.GateKind.PLAN) \
+            # no goal yet: the manager waits for it (the goal file is read when the run starts)
+            if snap.run.goal.strip() and not self.ms and not self.open_gate(C.GateKind.PLAN) \
                     and not any(x.key == K.PLAN_REQUEST for x in snap.messages.values()):
                 self.tell_manager(K.PLAN_REQUEST, {"goal": snap.run.goal})
             return

@@ -62,7 +62,7 @@ class Fixed:
 
 
 def keys(snap, msg, on=False, pairs=False):
-    """The reminder keys; the manager's lines for each pair (every turn) only with pairs=True."""
+    """The reminder keys; the manager's status rows only with pairs=True."""
     refs, given = reminders.lines(snap, msg, Fixed(on))
     got = [str(r.key) for r in refs]
     if snap.agents[msg.recipient].role == Role.MANAGER and not pairs:
@@ -78,7 +78,7 @@ def give(snap, agent_id, **given):
 def seen_all(snap):
     pool = ",".join(w.id for w in snap.workers)
     give(snap, "critic", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
-    return give(snap, "manager", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
+    return give(snap, "manager", team_status=reminders.status_digest(snap), workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
 
 
 class TestTexts(unittest.TestCase):
@@ -94,7 +94,7 @@ class TestTexts(unittest.TestCase):
     def test_PRM_1_each_text_uses_the_values_that_carry_content(self):
         free = {"agent", "attempts", "state_file", "turns_dir", "latest", "since", "available", "milestone",
                 "decide_again", "unsent", "request", "open_report", "idle_since", "new_session", "jobs", "workers",
-                "last_title", "score", "approved_plan", "pair"}  # pair: in test_PRM_4_manager_every_turn_a_line_per_pair
+                "last_title", "score", "approved_plan", "pair"}  # pair: in test_apply_lists_every_pair
         for key in TextKey:
             if key in (TextKey.COMMAND_REFUSED, TextKey.HANDOVER_WRITE):
                 continue
@@ -191,7 +191,7 @@ class TestPrompts(unittest.TestCase):
     def test_PRM_1_shorter_than_before_and_without_removed_controls(self):
         p = self.prompts()
         self.assertLess(len(p["critic"]), 12500 * 0.6)
-        self.assertLess(len(p["manager"]), 10500 * 0.8)
+        self.assertLess(len(p["manager"]), 3200)
         for who, text in p.items():
             self.assertNotRegex(text, r"\{[a-z_]+\}", who)
             self.assertNotRegex(text, REMOVED.replace("verdict|", ""), who)
@@ -270,7 +270,8 @@ class TestPrompts(unittest.TestCase):
 
     def test_the_manager_addresses_workers_and_critics_by_id(self):
         snap = snapshot(agent("critic", display="Mira"), workers=1)
-        out = texts.render(snap, message("x1", "manager", body="Hi.")).text
+        out = texts.render(snap, message("x1", "manager", key=TextKey.DISCUSSION_APPLY,
+                                         values={"request": ""})).text
         self.assertIn("worker-1: ", out)
         self.assertIn("| critic: idle", out)
         p = texts.system_prompt(snap, "manager")
@@ -309,7 +310,7 @@ class TestReview(unittest.TestCase):
     def test_WRK_failed_and_stopped_workers_keep_a_line(self):
         snap = seen_all(snapshot(agent("worker-1", status="failed"), agent("worker-2"), workers=2))
         snap.agents["worker-2"].stopped_by_user = True
-        refs, _ = reminders.lines(snap, message("x1", "manager"), Fixed(False))
+        refs, _ = reminders.lines(snap, message("x1", "manager", key=TextKey.DISCUSSION_APPLY), Fixed(False))
         out = texts.reminder(snap, "manager", refs)
         self.assertIn("worker-1: failed", out)
         self.assertIn("worker-2: stopped", out)
@@ -329,14 +330,15 @@ class TestReview(unittest.TestCase):
 
 
 class TestReminders(unittest.TestCase):
-    def test_PRM_4_manager_every_turn_a_line_per_pair(self):
+    def test_apply_lists_every_pair(self):
         snap = seen_all(snapshot(
             agent("worker-1", idle_since=T0 - 720, open_report="x9", assignment=C.Assignment("m", "Check the labels.")),
             agent("worker-2", status="waiting_job"), job("worker-2/j1"), BOARD, workers=2))
-        refs, given = reminders.lines(snap, message("x1", "manager", "worker-2"), Fixed(False))
-        self.assertEqual(given, {})
+        refs, given = reminders.lines(snap, message("x1", "manager", key=TextKey.DISCUSSION_APPLY), Fixed(False))
+        self.assertEqual(given, {"discussion": ""})
         self.assertEqual(texts.reminder(snap, "manager", refs), "\n".join([
             "<system-reminder>",
+            "2 workers: worker-1, worker-2.",
             "worker-1: idle for 12 min; assigned: Check the labels; you have not written to it since its last report"
             " | critic: idle",
             "worker-2: waiting for a job (`train.py`); nothing assigned yet",
@@ -348,27 +350,36 @@ class TestReminders(unittest.TestCase):
             m = message("x1", "critic", key=key, values=values(key) if key else {})
             got, _ = keys(snap, m, True)
             self.assertEqual([k for k in got if k != "rem_writing"], [])
-    def test_PRM_4_the_manager_gets_its_pair_lines_with_every_message(self):
-        for key in (None, TextKey.WORKER_FINAL, TextKey.DISCUSSION_APPLY, TextKey.GATE_ANSWERS):
-            m = message("x1", "manager", key=key, values=values(key) if key else {})
-            got, _ = keys(snapshot(), m, pairs=True)
-            self.assertIn("rem_worker_line", got)
+    def test_handoffs_only_show_the_reporting_pair(self):
+        snap = snapshot(agent("critic-worker-2"), workers=2)
+        for sender, key in [("worker-2", TextKey.WORKER_FINAL), ("critic-worker-2", TextKey.CRITIC_REPORT)]:
+            m = message("x1", "manager", sender, key=key, values=values(key))
+            refs, _ = reminders.lines(snap, m, Fixed(False))
+            pairs = [r.values for r in refs if r.key == TextKey.REM_WORKER_LINE]
+            self.assertEqual([(p["worker"], p["pair"]["id"]) for p in pairs], [("worker-2", "critic-worker-2")])
+
+    def test_discussion_links_status_only_on_entry(self):
+        snap = seen_all(snapshot(C.Discussion("manager", T0), workers=2))
+        chat = message("chat", "manager")
+        got, given = keys(snap, chat, on=True, pairs=True)
+        self.assertIn("rem_team_status", got)
+        self.assertFalse({"rem_worker_line", "rem_workers", "rem_unwatched", "rem_job_update"} & set(got))
+        give(snap, "manager", **given)
+        self.assertNotIn("rem_team_status", keys(snap, chat, on=True)[0])
+        snap.agents["worker-2"].stopped_by_user = True
+        got, _ = keys(snap, chat, pairs=True)
+        self.assertEqual(got, [])
+        self.assertNotIn("<system-reminder>", texts.render(snap, chat).text)
+
     def test_the_report_in_this_message_is_not_called_unanswered(self):
         snap = snapshot(agent("worker-1", open_report="x1"))
-        self.assertNotIn("since its last report", texts.render(snap, message("x1", "manager", "worker-1")).text)
+        m = message("x1", "manager", "worker-1", key=TextKey.WORKER_FINAL, values={"worker": "worker-1"})
+        self.assertNotIn("since its last report", texts.render(snap, m).text)
 
-    def test_WRK_6_WRK_9_pool_is_told_when_new_or_changed(self):
-        snap = snapshot(workers=2)
-        got, given = keys(snap, message("x1", "manager"), pairs=True)
-        self.assertEqual(got[got.index("rem_workers") + 1:][:2], ["rem_worker_line"] * 2)
-        give(snap, "manager", **given)
-        self.assertNotIn("rem_workers", keys(snap, message("x2", "manager"))[0])
-        snap.agents["worker-2"].lifecycle = C.Lifecycle.CLOSED
-        got, _ = keys(snap, message("x3", "manager"), pairs=True)
-        self.assertEqual((got.count("rem_worker_line"), got.count("rem_workers")), (1, 1))
     def test_no_worker(self):
-        out = texts.render(snapshot(workers=0), message("x1", "manager")).text
+        out = texts.render(snapshot(workers=0), message("x1", "manager", key=TextKey.DISCUSSION_APPLY)).text
         self.assertIn("No workers.", out)
+
     def test_PRM_4_PRM_5_golden_board_path_when_new_changed_or_compacted(self):
         snap = snapshot(BOARD)
         got, given = keys(snap, message("x1", "manager"))
@@ -412,12 +423,11 @@ class TestReminders(unittest.TestCase):
         m = message("answer", "manager", key=TextKey.GATE_ANSWERS, values={"decide_again": ""})
         self.assertNotIn("rem_review_decision", keys(snap, m, True)[0])
 
-    def test_PRM_4_in_a_discussion_only_the_board_is_kept(self):
+    def test_discussion_entry_omits_routine_reminders(self):
         snap = seen_all(snapshot(gate("g1"), BOARD, C.Discussion("manager", T0)))
         got, given = keys(snap, message("x1", "manager"), True)
         self.assertFalse({"rem_manager_pause", "rem_message_critic", "rem_open_gates"} & set(got))
-        self.assertIn("rem_golden_keep", got)
-        self.assertIn("rem_discussion", got)
+        self.assertEqual(got, ["rem_discussion", "rem_team_status"])
         self.assertEqual(given["discussion"], str(T0))
 
     def test_a_stale_discussion_mark_alone_does_not_imply_end_without_applying(self):
@@ -425,7 +435,7 @@ class TestReminders(unittest.TestCase):
         got, given = keys(snap, message("x1", "manager"))
         self.assertEqual((got, given), ([], {"discussion": ""}))
         m = message("x1", "manager", key=TextKey.DISCUSSION_APPLY, values={"request": ""})
-        self.assertEqual(keys(snap, m), ([], {"discussion": ""}))
+        self.assertEqual(keys(snap, m), (["rem_workers"], {"discussion": ""}))
 
     def test_golden_size_is_told_once_per_growth(self):
         big = GoldenBoard("/run/golden.md", "d1", chars=9000)

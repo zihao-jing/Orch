@@ -480,6 +480,13 @@ class TestSessions(Base):
         self.assertEqual(self.a().session.given, {"g": "m1"})
         self.fact(SessionChanged, session_id="s-worker-1", change=SessionChange.COMPACTED)
         self.assertEqual(self.a().session.given, {})
+        confirmed = self.a().session.compacted_at
+        self.assertGreater(confirmed, 0)
+        self.reopen()
+        self.assertEqual(self.a().session.compacted_at, confirmed)
+        self.fact(TurnEnded)
+        self.fact(TurnStarted, uid="next")
+        self.assertEqual(self.a().session.compacted_at, 0)
 
     def test_REC_7_REC_8_switch_keeps_the_old_session_until_done(self):
         self.make()

@@ -21,11 +21,11 @@ import re
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 
-from .contracts import (Action, AdvanceSwitch, Agent, AgentFailed, Choice, CloseGate, CommandReply, Drop, DropReason,
-                        ErrorClass, Event, FailCause, ForceSwitch, Gate, GateAnswer, GateCause, GateKind, HoldAgent,
-                        HoldReason, MarkFailed, Message, MessageStatus, OpenGate, OrchStarted, ProcessExited, Refusal,
+from .contracts import (Action, AdvanceSwitch, Agent, AgentFailed, CheckSwitchSession, Choice, CloseGate, CommandReply, Drop, DropReason,
+                        AgentEvent, ErrorClass, Event, FailCause, ForceSwitch, Gate, GateAnswer, GateCause, GateKind, HoldAgent,
+                        HoldReason, MarkFailed, Message, MessageStatus, OpenGate, OrchStarted, ProcessExited, QueueModel, Refusal, RouteChanged,
                         ReleaseAgent, Resend, RestartSession, Retry, RetryAgent, RetryState, Role, Send, SendFailed, SessionChange,
-                        SessionChanged, SmokeResult, SmokeTest, Snapshot, StartSwitch, Switch, SwitchReason, SwitchStep,
+                        SessionChanged, SmokeResult, SmokeTest, Snapshot, StartSwitch, Switch, SwitchReason, SwitchSessionChecked, SwitchStep,
                         Text, TextKey, TextRef, Tick, ToolStart, ToUser, Trigger, Turn, TurnEnded, TurnStatus, USER,
                         new_id)
 
@@ -76,12 +76,25 @@ class _Decide:
         elif isinstance(ev, ForceSwitch):
             self.force(ev, a)
         elif isinstance(ev, RetryAgent):
-            if a is not None and self.s.can_retry(a.id):
+            if ev.repaired and a and self.can_probe_route(a) and not a.retry.repair_stage:
+                self.probe_route(a)
+                self.add(CommandReply(ev.id))
+            elif (ev.retry_until and a and self.s.can_retry_now(a.id) and a.retry.until == ev.retry_until):
+                if a.switch:
+                    self.switch_again(a, a.switch, a.retry)
+                else:
+                    self.try_again(a)
+                self.add(CommandReply(ev.id))
+            elif not ev.repaired and not ev.retry_until and a is not None and self.s.can_retry(a.id):
                 self.works_again(a, a.choice)
                 self.add(CommandReply(ev.id))
             else:
                 why = Refusal.UNKNOWN if a is None else Refusal.NOT_RETRYABLE
                 self.add(CommandReply(ev.id, False, TextRef(TextKey.COMMAND_REFUSED, {"why": why})))
+        elif isinstance(ev, RouteChanged) and a and self.can_probe_route(a):
+            self.probe_route(a)
+        elif isinstance(ev, SwitchSessionChecked) and a:
+            self.session_checked(a, ev)
         elif a is not None:
             self.agent_event(a, ev)
         return self.out
@@ -96,16 +109,28 @@ class _Decide:
             self.turn_ended(a, ev)
         elif isinstance(ev, (Text, ToolStart)):
             if (a.switch and a.switch.step == C and a.switch.target.backend != "opencode"
-                    and _running(t) and (isinstance(ev, ToolStart) or ev.text.strip())):
+                    and (not t or same_model(a.switch.target, t.reported_model or a.actual_model))
+                    and _running(t) and self.confirmation_turn(a, t, ev) and (isinstance(ev, ToolStart) or ev.text.strip())):
                 self.done(a, a.switch)
         elif isinstance(ev, SessionChanged):
             self.session(a, ev)
         elif isinstance(ev, SendFailed):
+            if ev.dead_stream and a.proc is None and self.can_resume_cli(a):
+                return self.cli_gone(a, ev.detail)
             self.failure(a, ev.error, ev.detail, hold=True)
         elif isinstance(ev, AgentFailed):
+            if (a.retry and a.retry.cli_resume and a.proc is None and self.can_resume_cli(a)
+                    and ev.error in (ErrorClass.TRANSIENT, ErrorClass.OTHER)):
+                return self.cli_gone(a, ev.why)
             self.failure(a, ev.error, ev.why, self.cut(a), hold=True)
         elif isinstance(ev, ProcessExited):
-            if ev.asked or ev.reported or self.s.running_jobs(a.id):  # with a job: the supervisor wakes the agent
+            if ev.asked or a.proc is not None:
+                return
+            if self.can_resume_cli(a) and (not ev.reported or ev.interrupted_turn) and (
+                    ev.exit_code != 0 or self.waiting(a) or self.s.running_jobs(a.id) or self.unfinished(a)):
+                why = f"CLI exited (code {ev.exit_code})" if ev.exit_code is not None else "CLI process exited"
+                return self.cli_gone(a, ev.detail or why)
+            if ev.reported or self.s.running_jobs(a.id):  # with a job: the supervisor wakes the agent
                 return
             if a.switch or self.waiting(a):  # an idle program with nothing to do opens again with the next message
                 self.failure(a, ErrorClass.TRANSIENT, ev.detail, self.cut(a), hold=True)
@@ -175,11 +200,44 @@ class _Decide:
 
     # ----------------------------------------------------------------------------------------------- failures
 
+    def can_resume_cli(self, a: Agent) -> bool:
+        return bool(a.caps.reconnects and a.session and a.session.session_id and not a.switch
+                    and not a.failed_why and not (a.retry and a.retry.repair_stage))
+
+    def cli_gone(self, a: Agent, detail: str) -> None:
+        # Keep the original retry budget across crashes of replacement processes and controller restarts.
+        r = a.retry
+        if not r or not (r.cli_resume or r.turn):
+            r = RetryState(turn=self.cut(a))
+        if r.attempt >= max(1, self.s.settings.retries) and not self.s.running_jobs(a.id):
+            return self.choice_failed(a, replace(r, cli_resume=False, why=detail))
+        delay = self.wait(r.attempt, 0, True) if r.attempt else 0
+        self.hold(a, HoldReason.SEND_FAILED)
+        self.retry(a, replace(r, cli_resume=True, awaiting_reply=False, why=detail, until=self.now + delay))
+
+    def confirmation_turn(self, a: Agent, turn: Optional[Turn], ev: AgentEvent) -> bool:
+        sw = a.switch
+        if not sw or not turn:
+            return False
+        if sw.first_message and sw.first_message not in turn.started_by + turn.joined:
+            return False
+        if ev.stream and a.proc and ev.stream != a.proc.stream:
+            return False
+        if isinstance(ev, TurnEnded) and ev.session_id and sw.new and ev.session_id != sw.new.session_id:
+            return False
+        return True
+
     def turn_ended(self, a: Agent, ev: TurnEnded) -> None:
         sw, t = a.switch, self.s.turns.get(a.id)
         writing = sw is not None and sw.step == H and sw.handover_by == a.id and t is not None \
             and TextKey.HANDOVER_WRITE in t.keys
+        if sw and sw.step == C and not self.confirmation_turn(a, t, ev):
+            return
+        if a.retry and a.retry.repair_stage == "session" and t and a.retry.repair_message not in t.started_by + t.joined:
+            return
         if ev.status == TurnStatus.ERROR:
+            if ev.meta.get("cli_exit") and self.can_resume_cli(a):
+                return  # ProcessExited follows with the death of this specific process.
             self.failure(a, ev.error or ErrorClass.OTHER, ev.detail, t.id if t else "", ev.retry_after)
         elif ev.status == TurnStatus.STOPPED:
             if writing:
@@ -192,13 +250,21 @@ class _Decide:
                 self.handover_missing(a, sw)  # type: ignore[arg-type]
         elif sw is not None and sw.step == C:
             reported = t.reported_model if t else ""
-            if sw.target.backend == "opencode" and (not reported or not same_model(sw.target, reported)):
-                why = f"OpenCode reported {reported or 'no model'}, expected {sw.target.label}"
+            if sw.target.backend == "codex":
+                reported = reported or a.actual_model
+            if (sw.target.backend == "opencode" and not reported) or (reported and not same_model(sw.target, reported)):
+                why = f"{sw.target.backend} reported {reported or 'no model'}, expected {sw.target.label}"
                 self.test_failed(a, sw, SmokeResult(a.id, self.now, choice=sw.target, ok=False,
                                                     error=ErrorClass.OTHER, why=why))
             else:
                 self.done(a, sw)
-        elif sw is None:
+        elif sw is not None and sw.reason == SwitchReason.BACKUP and sw.step in (P, T):
+            # The current session recovered before the backup opened.
+            self.add(StartSwitch(sw, cancel=True))
+            self.release(a, HoldReason.SWITCH)
+            self.release(a, HoldReason.SEND_FAILED)
+            self.close_gates(a)
+        elif sw is None and not (a.retry and a.retry.repair_stage):
             self.release(a, HoldReason.SEND_FAILED)
             self.close_gates(a)
 
@@ -212,6 +278,11 @@ class _Decide:
             return self.handover_missing(a, sw)
         if sw is not None and not (sw.step == P and sw.reason == SwitchReason.USER):
             return  # it is being switched anyway; what was cut off goes on after it
+        if a.retry and a.retry.repair_stage == "session":
+            return self.choice_failed(a, replace(a.retry, attempt=1, repair_stage="",
+                                                 why=f"Saved session failed: {why or error.value}", error=error))
+        if a.retry and a.retry.repair_stage in ("probe", "verified"):
+            return
         if self.down(a):
             return
         r = a.retry or RetryState()
@@ -239,6 +310,38 @@ class _Decide:
         wait = waits[min(attempt, len(waits)) - 1] if waits else 0.0
         return wait if others else max(wait, after)
 
+    def can_probe_route(self, a: Agent) -> bool:
+        return bool(a.retry and a.session and not a.on_backup and not a.switch and a.is_open
+                    and not a.retry.cli_resume and a.retry.error in (ErrorClass.TRANSIENT, ErrorClass.OTHER))
+
+    def probe_route(self, a: Agent) -> None:
+        # Tag the asynchronous result: an older probe may finish after another route change.
+        key = new_id(NAME, self.ev)
+        self.retry(a, replace(a.retry, repair_id=key, repair_stage="probe", repair_message="", until=0))
+        self.add(SmokeTest(a.id, a.choice, repair_id=key))
+
+    def attempt_repaired_session(self, a: Agent, r: RetryState) -> None:
+        if self.blocked(a) or self.s.running_jobs(a.id) or _running(self.s.turns.get(a.id)):
+            return
+        waiting = self.waiting(a)
+        pending = next((m for m in waiting if not m.taken_at and (not r.turn or m.continues == r.turn)), None)
+        original = self.s.turns.get(a.id)
+        if not pending and (not r.turn or original and original.id == r.turn and original.status == TurnStatus.OK):
+            self.release(a, HoldReason.SEND_FAILED)
+            self.close_gates(a)
+            self.retry(a, None)
+            return
+        self.release(a, HoldReason.SEND_FAILED)
+        self.add(RestartSession(a.id))
+        if pending:
+            mid = pending.id
+            if pending.sent_at:
+                self.add(Resend(mid, True))
+        else:
+            mid = self.send(a.id, TextKey.RETRY_CONTINUE, continues=r.turn)
+        self.retry(a, replace(r, repair_stage="session", attempt=0, repair_message=mid,
+                              until=self.now + self.s.settings.unanswered_after))
+
     def try_again(self, a: Agent) -> None:
         """The time `until` has come, outside a switch."""
         r, t = a.retry, self.s.turns.get(a.id)
@@ -249,6 +352,13 @@ class _Decide:
         if self.blocked(a) or (_running(t) and not frozen) or HoldReason.TURN in a.holds and not frozen:
             return
         waiting = self.waiting(a)
+        if r.cli_resume and a.proc is None:
+            self.release(a, HoldReason.SEND_FAILED)
+            self.retry(a, replace(r, attempt=r.attempt + 1, awaiting_reply=True, until=self.now + self.s.settings.unanswered_after))
+            self.add(RestartSession(a.id))
+            if r.turn and not any(m.continues == r.turn for m in waiting):
+                self.send(a.id, TextKey.RETRY_CONTINUE, continues=r.turn)
+            return
         if not r.turn and not waiting:
             self.release(a, HoldReason.SEND_FAILED)
             return self.retry(a, None)
@@ -272,13 +382,17 @@ class _Decide:
                     self.add(Resend(m.id, True))
         if r.turn and asked is None:
             self.send(a.id, TextKey.RETRY_CONTINUE, continues=r.turn)
-        self.retry(a, replace(r, until=self.now + self.s.settings.unanswered_after))
+        self.retry(a, replace(r, awaiting_reply=True, until=self.now + self.s.settings.unanswered_after))
 
     def choice_failed(self, a: Agent, state: RetryState, sw: Optional[Switch] = None) -> None:
         """The choice (a switch: its target) does not work: the next one, in order, or the agent has failed."""
         failed = sw.target if sw else a.choice
         tried = state.tried + [failed.label] * (failed.label not in state.tried)
-        c = self.candidate(a, state.error, tried, failed)
+        queued = (a.queued_model if sw and sw.reason == SwitchReason.BACKUP and not self.blocked(a)
+                   and not self.s.running_jobs(a.id) and not _running(self.s.turns.get(a.id)) else None)
+        c = queued or self.candidate(a, state.error, tried, failed)
+        if queued:
+            self.add(QueueModel(a.id))
         turn = state.turn or (sw.turn if sw else "")
         if c is None:
             return self.fail(a, replace(state, tried=tried, turn=turn), sw)
@@ -286,7 +400,8 @@ class _Decide:
         self.retry(a, RetryState(0, 0.0, state.error, state.why, "", tried))
         self.hold(a, HoldReason.SWITCH)
         step = P if not sw and self.s.running_jobs(a.id) else T
-        base = replace(self.fresh(a, c, SwitchReason.BACKUP), step=step, turn=turn, error=state.why)
+        base = replace(self.fresh(a, c, SwitchReason.USER if queued else SwitchReason.BACKUP), step=step, turn=turn, error=state.why,
+                       trigger_error=(sw.trigger_error or sw.error) if sw else state.why)
         if sw is None:
             return self.add(StartSwitch(base))
         if (state.why == FailCause.FROZEN.value and sw.new and sw.new.session_id
@@ -369,6 +484,20 @@ class _Decide:
 
     def smoked(self, a: Agent, ev: SmokeResult) -> None:
         sw = a.switch
+        if not ev.applies_to(sw):
+            return
+        if ev.repair_id:
+            r = a.retry
+            if sw or not r or r.repair_id != ev.repair_id or r.repair_stage != "probe" or not ev.choice.same(a.choice):
+                return
+            if ev.ok:
+                self.retry(a, replace(r, repair_stage="verified", until=0))
+            else:
+                self.choice_failed(a, replace(r, repair_stage="", why=f"Connection test failed: {ev.why}",
+                                              error=ev.error or ErrorClass.TRANSIENT))
+            return
+        if a.retry and a.retry.repair_stage and not sw:
+            return
         if sw is not None and sw.step == T and ev.choice.same(sw.target):
             return self.tested(a, sw) if ev.ok else self.test_failed(a, sw, ev)
         if not ev.ok or sw is not None or self.blocked(a):
@@ -383,7 +512,8 @@ class _Decide:
     def works_again(self, a: Agent, c: Choice) -> None:
         """REC-6: one of a failed agent's choices works."""
         r = a.retry or RetryState()
-        turn = r.turn or self.cut(a)
+        latest = self.s.turns.get(a.id)
+        turn = "" if latest is not None and latest.status == TurnStatus.OK else r.turn or self.cut(a)
         if not c.same(a.choice):
             self.hold(a, HoldReason.SWITCH)
             self.retry(a, RetryState(0, 0.0, r.error, r.why))
@@ -397,7 +527,7 @@ class _Decide:
             self.add(RestartSession(a.id))
         if turn and not any(m.continues == turn for m in self.waiting(a)):
             self.send(a.id, TextKey.RETRY_CONTINUE, continues=turn)
-        self.retry(a, RetryState(0, self.now + self.s.settings.unanswered_after, r.error, r.why, turn))
+        self.retry(a, RetryState(0, self.now + self.s.settings.unanswered_after, r.error, r.why, turn, awaiting_reply=True))
 
     def may_return(self, a: Agent) -> bool:
         """REC-5: on a backup, idle, and the session goes on with the main choice."""
@@ -420,7 +550,7 @@ class _Decide:
                       new_session=new is None and self.history(a))
 
     def step(self, sw: Switch, step: SwitchStep, **kw: Any) -> None:
-        self.add(AdvanceSwitch(replace(sw, step=step, step_at=self.now, **kw)))
+        self.add(AdvanceSwitch(replace(sw, step=step, step_at=self.now, checked_at=0, **kw)))
 
     def ready(self, a: Agent, sw: Switch) -> bool:
         if self.blocked(a):
@@ -488,7 +618,7 @@ class _Decide:
             self.retry(a, replace(a.retry, attempt=a.retry.attempt if sw.step in (O, C) else 0, until=0.0, turn=""))
         self.hold(a, HoldReason.SWITCH)
         self.release(a, HoldReason.SEND_FAILED)
-        sw = replace(sw, step=O, step_at=self.now, turn=turn, **kw)
+        sw = replace(sw, step=O, step_at=self.now, checked_at=0, turn=turn, **kw)
         self.add(StartSwitch(sw) if kind is StartSwitch else AdvanceSwitch(sw))
 
     def new_session(self, a: Agent, state: RetryState) -> None:
@@ -613,7 +743,7 @@ class _Decide:
         self.release(a, HoldReason.SEND_FAILED)
         self.close_gates(a, GATES + (GateCause.HANDOVER,))
         if a.retry is not None:
-            self.retry(a, replace(a.retry, attempt=0, until=self.now + self.s.settings.unanswered_after, turn=""))
+            self.retry(a, None)
         self.send(USER, TextKey.NOTE_SWITCHED, {"agent": a.id, "choice": sw.target.label, "new_session": sw.new_session},
                   kind=ToUser)
 
@@ -624,7 +754,7 @@ class _Decide:
             self.drop_first(sw)
             return self.open(a, replace(sw, first_message="", step=T), new=None, tried_new=True, error=why,
                              new_session=self.history(a))
-        state = replace(r, attempt=r.attempt + 1, error=error, why=why, until=0.0)
+        state = replace(r, attempt=r.attempt + 1, error=error, why=why, until=0.0, awaiting_reply=False)
         if error in (ErrorClass.TRANSIENT, ErrorClass.OTHER) and state.attempt < self.s.settings.retries:
             if hold:
                 self.hold(a, HoldReason.SEND_FAILED)
@@ -723,6 +853,23 @@ class _Decide:
             return
         if sw is not None:
             return self.switch_tick(a, sw)
+        if a.queued_model and not self.blocked(a) and not _running(self.s.turns.get(a.id)) and not self.s.running_jobs(a.id):
+            target = a.queued_model
+            self.add(QueueModel(a.id))
+            if not (a.choice.same(target) and same_model(target, a.actual_model)):
+                self.add(StartSwitch(self.fresh(a, target, SwitchReason.USER)))
+            return
+        if r and r.repair_stage == "probe":
+            return
+        if r and r.repair_stage == "verified":
+            return self.attempt_repaired_session(a, r)
+        if r and r.repair_stage == "session":
+            if (self.now >= r.until and not self.blocked(a) and not _running(self.s.turns.get(a.id))
+                    and not self.s.running_jobs(a.id)):
+                msg = self.s.messages.get(r.repair_message)
+                if msg and msg.sent_at and not msg.holds:
+                    self.choice_failed(a, replace(r, repair_stage="", attempt=1, why="Saved session did not answer"))
+            return
         if HoldReason.SWITCH in a.holds and not any(HoldReason.SWITCH in m.bypass and m.sendable for m in self.waiting(a)):
             self.release(a, HoldReason.SWITCH)
         if self.down(a):
@@ -735,8 +882,31 @@ class _Decide:
         elif self.may_return(a) and self.return_due(a):
             self.add(SmokeTest(a.id, a.choices[0]))
 
+    def session_checked(self, a: Agent, ev: SwitchSessionChecked) -> None:
+        sw = a.switch
+        if (not sw or not sw.new or ev.switch_created != sw.created or ev.first_message != sw.first_message
+                or ev.session_id != sw.new.session_id or not ev.model or not same_model(sw.target, ev.model)):
+            return
+        if sw.step == O and sw.first_message and ev.answered:
+            self.done(a, sw)
+        elif sw.step == O:
+            self.opened(a, sw)
+        elif sw.step == C and ev.answered:
+            self.done(a, sw)
+
     def switch_tick(self, a: Agent, sw: Switch) -> None:
         r = a.retry
+        reads_session = (sw.step in (O, C) and sw.target.backend == "codex"
+                         or sw.step == O and sw.target.backend == "opencode")
+        if (reads_session and sw.new and a.proc
+                and a.proc.stream == sw.new.session_id and not self.blocked(a)):
+            since = max(sw.step_at, self.s.orch_started)
+            due = r.until if r and r.until else since + self.s.settings.unanswered_after
+            if self.now >= due and (sw.checked_at < since or sw.checked_at == 0
+                                    or _running(self.s.turns.get(a.id))
+                                    and self.now - sw.checked_at >= self.s.settings.unanswered_after):
+                self.add(CheckSwitchSession(a.id, sw.created, sw.first_message))
+                return
         if sw.step == P:
             if self.ready(a, sw):
                 return self.test(a, sw)

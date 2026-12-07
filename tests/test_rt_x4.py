@@ -174,6 +174,13 @@ class AgyParseTest(unittest.TestCase):
         self.assertEqual((end.status, end.text, end.session_id), (TurnStatus.OK, "ONE\n", CONV))
         self.assertEqual([e.text for e in evs if isinstance(e, Text)], ["ONE", "\n"])
 
+    def test_empty_success_preserves_denied_tool_name(self) -> None:
+        result = {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "write_file"}]}
+        write(self.path, *RECORDED_TURN[:-1], L({"event": "result", "result": result}))
+        end = read_all(agy_adapter(self.clock, self.path))[-1]
+        self.assertEqual(end.meta["denied_tools"], ["write_file"])
+        self.assertEqual(end.status, TurnStatus.OK)
+
     def test_unknown_conversation_id_is_reported_as_lost(self) -> None:
         """Probe: an unknown --conversation id silently starts a NEW conversation; Orch must report it, not go on."""
         write(self.path, *RECORDED_TURN)
@@ -223,6 +230,15 @@ class AgyParseTest(unittest.TestCase):
         a = agy_adapter(self.clock, self.path)
         self.assertEqual(read_all(a), [])
         self.assertEqual(a.off, 0)
+
+    def test_dead_process_with_truncated_record_reports_exit_once(self) -> None:
+        write(self.path, RECORDED_TURN[0], '{"event":"result"')
+        a = agy_adapter(self.clock, self.path)
+        with mock.patch.object(a, "_alive_now", return_value=False):
+            events = list(a.events())
+            self.assertIsInstance(events[-1], ProcessExited)
+            self.assertTrue(any(isinstance(event, SessionChanged) for event in events))
+            self.assertEqual(list(a.events()), [])
 
     def test_multi_event_record_keeps_start_position_and_unique_uids(self) -> None:
         """Contract: all but the last event of a record carry the record's start as pos; uids tell them apart."""
@@ -425,12 +441,22 @@ class AgyRestTest(unittest.TestCase):
 
     def test_terminal_command_is_interactive_on_the_conversation(self) -> None:
         spec = AgentSpec(agent="w1", choice=Choice(backend="agy", model="gemini-3.8-flash-low",
-                                                   options={"executable": "/x/agy", "mode": "auto"}))
+                                                   options={"executable": "/x/agy", "mode": "plan"}))
         cmd = AgyAdapter(self.clock).terminal_command(spec, SessionRef(session_id=CONV))
         self.assertEqual(cmd[0], "/x/agy")
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
         self.assertNotIn("--input-format", cmd)
         self.assertEqual(cmd[cmd.index("--conversation") + 1], CONV)
         self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.8-flash-low")
+
+    def test_default_mode_for_new_resumed_and_interactive_sessions(self) -> None:
+        adapter = AgyAdapter(self.clock)
+        choice = Choice(backend="agy")
+        session = SessionRef(session_id=CONV)
+        for saved, terminal in ((None, False), (session, False), (session, True)):
+            args = adapter._args(choice, saved, terminal)
+            self.assertEqual(args.count("--mode"), 1)
+            self.assertEqual(args[args.index("--mode") + 1], "accept-edits")
 
     def test_transcript_gives_user_lines_and_replies_after_since(self) -> None:
         logs = os.path.join(self.tmp, "brain", CONV, ".system_generated", "logs")
@@ -444,7 +470,7 @@ class AgyRestTest(unittest.TestCase):
         self.assertEqual([(s.by, s.text) for s in later],
                          [("user", "What was the code word? Reply with it and then the word TERMINAL."),
                           ("w1", "PELICAN TERMINAL")])
-        self.assertEqual(a.transcript(SessionRef(session_id="no-such"), 0), [])
+        self.assertIsNone(a.transcript(SessionRef(session_id="no-such"), 0))
 
     def test_models_listing(self) -> None:
         ms = models_from(MODELS_OUT)

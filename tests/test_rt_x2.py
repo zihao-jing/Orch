@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 from rt_helpers import *  # noqa: F403
 from orch.runtime.adapters import make
@@ -126,6 +127,39 @@ class TestOpen(Rig):
 
 
 class TestTurns(Rig):
+    def test_switch_check_requires_the_loaded_thread_and_its_own_confirmation(self):
+        ad, proc, spec = self.started()
+        mid = "x0000000000a1"
+        ad.send(mid, "hello")
+        self.until(ad, self.ended)
+        with patch.object(ad, "_rpc", wraps=ad._rpc) as rpc:
+            self.assertEqual(ad.check_session(mid, replace(spec.choice, effort="high")), ("", "", False))
+            self.assertEqual(ad.check_session(mid, replace(spec.choice, model="other")), ("", "", False))
+            self.assertEqual(ad.check_session("foreign", spec.choice), (proc.stream, "fake-model", False))
+            self.assertEqual(ad.check_session(mid, spec.choice), (proc.stream, "fake-model", True))
+            self.assertEqual({c.args[0] for c in rpc.call_args_list}, {"thread/read", "thread/turns/list"})
+        for ident, status in [(proc.stream, "notLoaded"), ("foreign", "idle")]:
+            with patch.object(ad, "_rpc", return_value={"thread": {"id": ident, "status": {"type": status},
+                                                                    "model": "fake-model"}}):
+                self.assertEqual(ad.check_session(mid, spec.choice), ("", "", False))
+
+    def test_history_recovers_a_missing_completion_once(self):
+        ad = self.adapter()
+        ad.agent, ad.thread_id = "worker-1", "thread"
+        ad._ws = Mock()
+        ad._started(ad._begin("turn"))
+        turn = {"id": "turn", "status": "completed", "items": [
+            {"id": "input", "type": "userMessage", "clientId": "x0000000000aa"},
+            {"id": "compaction", "type": "contextCompaction"},
+            {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "verdict"},
+        ]}
+        ad._rpc = Mock(return_value={"data": [turn]})
+        ad._last_turn_poll -= 16
+        ad._poll_turn_completion()
+        ad._note({"method": "turn/completed", "params": {"turn": turn}})
+        ends = [e for e in ad._out if isinstance(e, TurnEnded)]
+        self.assertEqual([(e.text, e.status) for e in ends], [("verdict", TurnStatus.OK)])
+
     def test_a_message_gives_receipt_turn_and_text(self):
         ad, proc, _ = self.started()
         ad.send("x0000000000a1", "hello")
@@ -244,6 +278,18 @@ class TestJobs(Rig):
 
 
 class TestReconnect(Rig):
+    def test_catches_up_completed_boundary_if_orch_still_has_it_open(self):
+        ad, proc, _ = self.started()
+        ad.send("x0000000000aa", "hello")
+        end = next(e for e in self.until(ad, self.ended) if isinstance(e, TurnEnded))
+        proc.read_pos = end.pos.partition("/")[0] + "/"
+        ad.detach()
+
+        restarted = self.adapter()
+        self.assertTrue(restarted.reconnect(proc, replay_boundary=True))
+        ends = [e for e in restarted.events() if isinstance(e, TurnEnded)]
+        self.assertEqual([(e.uid, e.text) for e in ends], [(end.uid, end.text)])
+
     def test_REC_7_catching_up_gives_the_events_the_live_stream_gave(self):
         ad, proc, spec = self.started()
         list(ad.events())
@@ -347,6 +393,31 @@ class TestProcess(Rig):
 
 
 class TestAround(Rig):
+    def test_repeated_attaches_to_saved_session_each_report_a_distinct_resume(self):
+        owner, proc, spec = self.started()
+        keys = []
+        for _ in range(2):
+            client = self.adapter()
+            joined = client.start(spec, SessionRef(proc.stream))
+            self.assertEqual(joined.pid, proc.pid)
+            event = next(e for e in client.events() if isinstance(e, SessionChanged))
+            self.assertEqual((event.change, event.session_id), (SessionChange.RESUMED, proc.stream))
+            keys.append(event.key)
+            client.detach()
+        self.assertNotEqual(*keys)
+
+    def test_codex_process_has_no_proxy_from_either_environment(self):
+        ad = self.adapter()
+        spec = self.spec()
+        spec.choice.env.update({"https_proxy": "http://agent-proxy", "CODEX_TEST_SETTING": "preserved"})
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://parent-proxy", "all_proxy": "socks5://parent-proxy",
+                                     "No_Proxy": "localhost"}):
+            proc = ad.start(spec, None)
+        with open(f"/proc/{proc.pid}/environ", "rb") as f:
+            env = dict(kv.split(b"=", 1) for kv in f.read().split(b"\0") if kv)
+        self.assertFalse(any(k.lower().endswith(b"_proxy") for k in env))
+        self.assertEqual(env[b"CODEX_TEST_SETTING"], b"preserved")
+
     def test_terminal_command_joins_the_session_with_the_agents_settings(self):
         ad = self.adapter()
         spec = self.spec(sandbox="workspace-write")
@@ -356,8 +427,10 @@ class TestAround(Rig):
         self.assertEqual(cmd[3], "unix://" + os.path.join(self.dir, "cli", "worker-1", "s.sock"))
         self.assertEqual(cmd[-1], "tid-1")
         joined = " ".join(cmd)
-        for want in ('model="fake-model"', 'model_reasoning_effort="low"', "developer_instructions=", "sandbox_mode="):
+        for want in ('model="fake-model"', 'model_reasoning_effort="low"', "developer_instructions="):
             self.assertIn(want, joined)
+        self.assertNotIn("sandbox_mode=", joined)
+        self.assertNotIn("approval_policy=", joined)
         self.assertNotIn("bypass", joined)  # never a permission-bypassing flag unless the agent's options say so
         self.assertNotIn("--yolo", joined)
 

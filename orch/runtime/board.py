@@ -618,7 +618,7 @@ def _live_item(line: str) -> Optional[Dict[str, Any]]:
     if not isinstance(d, dict) or d.get("k") not in ("text", "tool"):
         return None
     item = {"at": d.get("at", 0), "k": d["k"], "s": str(d.get("s", ""))}
-    for key in ("turn", "tool_id", "call"):
+    for key in ("turn", "tool_id", "call", "block_id"):
         if isinstance(d.get(key), str):
             item[key] = d[key]
     return item

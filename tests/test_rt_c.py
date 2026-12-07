@@ -195,6 +195,18 @@ class TestCriticReplies(unittest.TestCase):
         self.assertEqual([m.body for m in sent_to(acts, "worker-1")], ["a", "b"])
         self.assertEqual([m.body for m in sent_to(acts, "critic")], ["c"])
 class TestManagerReplies(unittest.TestCase):
+    def test_denied_tool_on_empty_manager_reply_only_notifies_user(self):
+        for trigger in ("user_chat", "job", "critic", "orch"):
+            with self.subTest(trigger=trigger):
+                s, ev = parsed(snapshot(), "manager", "", triggers=[trigger])
+                ev.meta["denied_tools"] = ["command"]
+                notice, = decide(R, s, ev)
+                self.assertIsInstance(notice, ToUser)
+                self.assertEqual((notice.message.sender, notice.message.recipient), ("orch", USER))
+                self.assertIn("command", notice.message.body)
+                self.assertEqual(notice.message.turn, s.turns["manager"].id)
+                self.assertFalse(notice.message.needs_answer)
+
     TEXT = ('Thinking. <question>Which db?\nA) pg\nB) sqlite</question><pause>wait for it</pause>'
             '<message to="critic">Continue with tests.</message><message to="worker-1">Hi.</message>')
 

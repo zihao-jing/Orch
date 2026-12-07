@@ -1033,9 +1033,10 @@ def validate(cfg: Config, check_paths: bool = False) -> List[str]:
                         raise ConfigError(f"{where}: verifier {v.name!r} references unknown worker {ref!r}")
         if c.mode == "managed":
             mgr, ver, wrk = m.by_role("manager"), m.by_role("verifier"), m.by_role("worker")
-            if len(mgr) != 1 or len(ver) != 1 or not wrk:
-                raise ConfigError(f"{where}: managed mode needs exactly one agent with role: manager, one with "
-                                  f"role: verifier (the critic) and at least one with role: worker")
+            # one critic per worker is fine (docs/pairs.md); the runtime adds critic-<worker> when a run starts
+            if len(mgr) != 1 or not ver or not wrk:
+                raise ConfigError(f"{where}: managed mode needs exactly one agent with role: manager, at least one "
+                                  f"with role: verifier (the critic) and at least one with role: worker")
             if c.milestone_rounds < 1:
                 raise ConfigError(f"{where}: controller.milestone_rounds must be >= 1")
             if m.max_rounds <= c.milestone_rounds:

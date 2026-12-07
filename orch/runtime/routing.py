@@ -115,9 +115,16 @@ def decide(snap: Snapshot, event: Event, prior: Sequence[Action] = ()) -> List[A
 def _reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
     agent, turn = snap.agents.get(ev.agent), snap.turns.get(ev.agent)
     if (agent is None or turn is None or turn.reply is None or turn.status != TurnStatus.OK
-            or agent.role not in (Role.MANAGER, Role.CRITIC, Role.WORKER) or TextKey.HANDOVER_WRITE in turn.keys):
+            or agent.role not in (Role.MANAGER, Role.CRITIC, Role.WORKER)):
         return []
     out = _Out(ev)
+    if agent.role == Role.MANAGER and not turn.text.strip() and ev.meta.get("denied_tools"):
+        tools = ", ".join(ev.meta["denied_tools"])
+        out.add(ToUser, out.message(ORCH_ID, USER, f"Permission denied for {tools}. The manager returned no reply.",
+                                    turn=turn.id))
+        return out.actions
+    if TextKey.HANDOVER_WRITE in turn.keys:
+        return []
     if agent.role == Role.CRITIC and not snap.drafting(agent.id) and not set(turn.triggers) == {Trigger.USER_CHAT}:
         _worker(snap, out, agent, turn)  # a critic reports to the manager as a worker does
         _broken(snap, out, agent, turn, list(turn.reply.broken))

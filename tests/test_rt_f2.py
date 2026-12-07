@@ -46,7 +46,8 @@ class World:
         self.s, ev = turn_ended(self.s, agent_id, text, error=error, started_by=list(started_by), **kw)
         if status == "stopped":
             self.s.turns[agent_id].status, ev = TurnStatus.STOPPED, replace(ev, status=TurnStatus.STOPPED)
-        return self.do(ev)
+        proc = self.a(agent_id).proc
+        return self.do(replace(ev, stream=proc.stream) if proc else ev)
 
     def opened(self, change: str = "new", agent_id: str = W) -> List[Action]:
         """The engine opened the CLI: the store's part of SessionChanged."""
@@ -155,6 +156,99 @@ def fail_five_times(test: Any, w: World) -> None:
 
 
 class TestRetry(unittest.TestCase):
+    def test_failed_turn_followed_by_cli_exit_keeps_retry_budget(self):
+        w = world()
+        w.a().caps = replace(w.a().caps, reconnects=True)
+        w.s.settings.retries = 3
+        w.message("task")
+        w.taken("task")
+        w.end(error="transient", started_by=["task"])
+        w.a().proc = None
+        w.ev(ProcessExited, exit_code=1)
+        retry = w.a().retry
+        self.assertEqual(retry.attempt, 1)
+        self.assertGreater(retry.until, w.s.now)
+        assert_none(self, w.later(1), Send)
+        acts = w.later(retry.until - w.s.now)
+        go = assert_has(self, acts, Send, key=TextKey.RETRY_CONTINUE)
+        w.taken(go.message.id)
+        assert_has(self, w.end(error="transient", started_by=[go.message.id]), StartSwitch)
+
+    def test_dead_cli_reopen_is_bounded_and_honors_terminal_ownership(self):
+        w = world()
+        a = w.a()
+        a.proc = None
+        a.caps = replace(a.caps, reconnects=True)
+        w.s.settings.retries = 1
+        a.holds.append(HoldReason.TERMINAL)
+        w.ev(ProcessExited, exit_code=134)
+        self.assertTrue(a.retry.cli_resume)
+        assert_none(self, w.later(1), RestartSession)
+        a.holds.remove(HoldReason.TERMINAL)
+        assert_has(self, w.later(1), RestartSession)
+        self.assertEqual(a.retry.attempt, 1)
+        acts = w.ev(ProcessExited, exit_code=134)
+        assert_has(self, acts, StartSwitch)
+        assert_none(self, acts, RestartSession)
+
+    def test_route_repair_ignores_stale_probes_and_falls_back_on_the_failed_stage(self):
+        for probe_ok in (False, True):
+            with self.subTest(probe_ok=probe_ok):
+                w = world()
+                w.message("task")
+                w.taken("task")
+                w.end(error="transient", started_by=["task"])
+                probe = assert_has(self, w.do(RetryAgent(W, w.s.now, "fix", repaired=True)), SmokeTest)
+                def result(key, ok):
+                    return w.do(SmokeResult(W, w.s.now, choice=CLAUDE, ok=ok, repair_id=key,
+                                            why="" if ok else "offline", error=None if ok else ErrorClass.TRANSIENT))
+                self.assertEqual(result("old", True), [])
+                self.assertEqual(result("", True), [])
+                acts = result(probe.repair_id, probe_ok)
+                if probe_ok:
+                    self.assertEqual(w.a().retry.repair_stage, "verified")
+                    acts = w.later(1)
+                    assert_has(self, acts, RestartSession)
+                    mid = assert_has(self, acts, Send, key=TextKey.RETRY_CONTINUE).message.id
+                    assert_none(self, w.later(1), Send)
+                    w.taken(mid)
+                    acts = w.end(error="transient", detail="timeout", started_by=[mid])
+                else:
+                    assert_none(self, acts, RestartSession)
+                    assert_none(self, acts, Send)
+                switch = assert_has(self, acts, StartSwitch).switch
+                self.assertEqual(switch.target, CODEX)
+                self.assertEqual(switch.error, "Saved session failed: timeout" if probe_ok else "Connection test failed: offline")
+
+    def test_replaced_switch_ignores_previous_probe_for_the_same_model(self):
+        w = world()
+        sw = Switch(W, CODEX, step=SwitchStep.TESTING, created=w.s.now, step_at=w.s.now, command_id="new")
+        w.a().switch = sw
+        for key in ("", replace(sw, command_id="previous").probe_key):
+            self.assertEqual(w.do(SmokeResult(W, w.s.now, choice=CODEX, ok=True, switch_probe=key)), [])
+
+    def test_success_on_current_model_cancels_pending_backup_test(self):
+        w = world(choices=[CLAUDE, CODEX])
+        w.end(error="billing")
+        self.assertEqual(w.a().switch.step, SwitchStep.TESTING)
+
+        acts = w.end()
+        assert_has(self, acts, StartSwitch, cancel=True)
+        self.assertIsNone(w.a().switch)
+        self.assertNotIn(HoldReason.SWITCH, w.a().holds)
+        assert_none(self, smoke(w, ok=False, choice=CODEX), MarkFailed)
+
+    def test_manual_retry_does_not_replay_an_old_turn_after_success(self):
+        w = world()
+        w.end()
+        w.a().failed_why = "late backup timeout"
+        w.a().holds.append(HoldReason.SEND_FAILED)
+        w.a().retry = RetryState(turn="r001-t00-worker-1")
+
+        acts = w.do(RetryAgent(W, w.s.now, id="recover"))
+        assert_has(self, acts, ReleaseAgent, reason=HoldReason.SEND_FAILED)
+        assert_none(self, acts, Send)
+
     def test_manual_retry_continues_failed_turn_once_on_current_model(self):
         w = world(choices=[CLAUDE])
         w.message("m1")
@@ -168,6 +262,28 @@ class TestRetry(unittest.TestCase):
         assert_none(self, acts, StartSwitch)
         self.assertFalse(w.s.can_retry(W))
         duplicate = w.do(RetryAgent(W, w.s.now, id="second-click"))
+        assert_has(self, duplicate, CommandReply, ok=False)
+        assert_none(self, duplicate, Send)
+
+    def test_retry_now_advances_only_the_displayed_backoff(self):
+        w = world()
+        w.message("m1")
+        w.taken("m1")
+        w.end(error="transient", started_by=["m1"])
+        due = w.a().retry.until
+        self.assertGreater(due, w.s.now)
+        self.assertTrue(public_state(w.s)["agents"][W]["can_retry_now"])
+        click = RetryAgent(W, w.s.now, "retry-now", retry_until=due)
+        assert_has(self, w.do(replace(click, retry_until=due - 1)), CommandReply, ok=False)
+        w.a().holds.append(HoldReason.TERMINAL)
+        assert_has(self, w.do(click), CommandReply, ok=False)
+        w.a().holds.remove(HoldReason.TERMINAL)
+        acts = w.do(click)
+        assert_has(self, acts, CommandReply, ok=True)
+        assert_has(self, acts, Send, key=TextKey.RETRY_CONTINUE, continues=w.s.turns[W].id)
+        assert_none(self, acts, StartSwitch)
+        self.assertFalse(w.s.can_retry_now(W))
+        duplicate = w.do(replace(click, id="second-click"))
         assert_has(self, duplicate, CommandReply, ok=False)
         assert_none(self, duplicate, Send)
 
@@ -377,6 +493,20 @@ class TestSwitch(unittest.TestCase):
         a.tools = []
         sw = assert_has(self, w.later(1), AdvanceSwitch).switch
         self.assertEqual((sw.target, sw.new.session_id, sw.turn, sw.forced), (c, "handover", t.id, True))
+
+    def test_only_the_matching_switch_thread_and_input_can_confirm_a_stall(self):
+        w = world()
+        a = w.a()
+        ref = SessionRef("saved", CODEX.session_key, CODEX)
+        a.switch = Switch(W, CODEX, step=SwitchStep.CONFIRMING, new=ref, first_message="confirm", created=w.s.now)
+        ev = SwitchSessionChecked(W, w.s.now, session_id="saved", model=CODEX.model, answered=True,
+                                  switch_created=w.s.now, first_message="confirm")
+        for other in [replace(ev, switch_created=1), replace(ev, first_message="foreign"),
+                      replace(ev, session_id="other"), replace(ev, model="wrong"), replace(ev, answered=False)]:
+            assert_none(self, w.do(other), AdvanceSwitch)
+        w.message("unrelated")
+        assert_none(self, w.end(started_by=["unrelated"]), AdvanceSwitch)
+        self.assertEqual(assert_has(self, w.do(ev), AdvanceSwitch).switch.step, SwitchStep.DONE)
 
     def test_opencode_confirms_only_a_successful_turn_on_target(self):
         target = Choice(backend="opencode", provider="p", model="gemini")

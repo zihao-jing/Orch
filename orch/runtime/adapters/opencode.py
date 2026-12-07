@@ -33,7 +33,10 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
+from queue import Empty, SimpleQueue
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote
@@ -42,7 +45,7 @@ from ..contracts import (AgentEvent, AgentSpec, Caps, Choice, ErrorClass, Job, J
                          JobState, ModelInfo, ModelReported, ProcRef, ProcessExited, Received, Said, SessionChange,
                          SessionChanged, SessionRef, Text, ToolEnd, ToolStart, TurnEnded, TurnStarted, TurnStatus,
                          USER)
-from .base import AdapterError, BaseAdapter, classify_error, job_id
+from .base import AdapterError, BaseAdapter, classify_error, job_id, running_process_start
 
 OURS = re.compile(r"^x[0-9a-f]{12}$")
 # JOB-1: only simple forms are caught (probe 9); a deny rule never widens what the user's own config allows
@@ -133,8 +136,7 @@ def _text_of(rec: Dict[str, Any]) -> str:
 def _start_time(pid: int) -> float:
     """When a process started (epoch seconds), 0.0 if it cannot be told: pid and start time identify a process."""
     try:
-        out = " ".join(subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                                      timeout=3, env={**os.environ, "LC_ALL": "C"}).stdout.split())
+        out = running_process_start(pid)
         return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return 0.0
@@ -179,6 +181,7 @@ class OpenCodeAdapter(BaseAdapter):
         self.port = self.pid = 0
         self.pstart = 0.0
         self.auto = True
+        self.legacy = False
         self.dir = Path(".")
         self.popen: Any = None
         self.attached = self._gone = False
@@ -199,7 +202,8 @@ class OpenCodeAdapter(BaseAdapter):
         self._known: Dict[str, Job] = {}
         self._kind: Dict[str, str] = {}
         self._ended: Dict[str, Job] = {}
-        self._compacted: set = set()
+        self._compacted: set = set(self._seen)
+        self._compact_errors = SimpleQueue()
         self._model = ""
         self._last_poll = -1e18
         self._exit_reported = self._lost = False
@@ -233,7 +237,7 @@ class OpenCodeAdapter(BaseAdapter):
             if popen.poll() is not None:
                 raise AdapterError("opencode serve exited at startup (see its log)", ErrorClass.TRANSIENT)
             try:
-                if _request(port, pw, cwd, "GET", "/api/info", timeout=2)[0] == 200:
+                if self._probe_api(port, pw, cwd, timeout=2):
                     return
             except AdapterError:
                 pass
@@ -241,6 +245,19 @@ class OpenCodeAdapter(BaseAdapter):
         if popen.poll() is None:  # our own child, not reaped: its pid is ours
             self._signal(popen.pid, signal.SIGKILL, verified=True)
         raise AdapterError("opencode serve did not come up in 30 s", ErrorClass.TRANSIENT)
+
+    def _probe_api(self, port: int, pw: str, cwd: str, timeout: float) -> bool:
+        status, info = _request(port, pw, cwd, "GET", "/api/info", timeout=timeout)
+        if status == 200 and isinstance(info, dict):
+            self.legacy = False
+            self.caps = type(self).caps
+            return True
+        status, info = _request(port, pw, cwd, "GET", "/global/health", timeout=timeout)
+        if status != 200 or not isinstance(info, dict) or info.get("healthy") is not True:
+            return False
+        self.legacy = True
+        self.caps = replace(type(self).caps, sends_while_writing=False, job_record=False, wakes_itself=False)
+        return True
 
     def _info_path(self) -> Path:
         return self.dir / "server.json"
@@ -293,7 +310,7 @@ class OpenCodeAdapter(BaseAdapter):
         if not self._live(pid, pstart):
             return False
         try:
-            ok = _request(int(info["port"]), pw, info.get("cwd", ""), "GET", "/api/info", timeout=3)[0] == 200
+            ok = self._probe_api(int(info["port"]), pw, info.get("cwd", ""), timeout=3)
         except (AdapterError, KeyError, ValueError):
             ok = False
         if ok:
@@ -335,7 +352,8 @@ class OpenCodeAdapter(BaseAdapter):
         os.chmod(self.dir, 0o700)
         self._finish_stop()
         config, agent = self._server_config(spec)
-        if not self._adopt():
+        adopted = self._adopt()
+        if not adopted:
             info = self._read_info()
             self._signal(int(info.get("pid") or 0), signal.SIGTERM, pstart=float(info.get("pstart") or 0))
             port, pw = _free_port(), secrets.token_urlsafe(24)
@@ -368,7 +386,8 @@ class OpenCodeAdapter(BaseAdapter):
                 return self._proc()
             if status != 200:
                 raise _fail(status, data, "session")
-            self._set_model(sid, data, spec.choice)
+            if not self.legacy:
+                self._set_model(sid, data, spec.choice)
             changed = SessionChange.RESUMED
         else:
             sid = self._create(spec, agent)
@@ -380,13 +399,15 @@ class OpenCodeAdapter(BaseAdapter):
             self._reset_reading(self._boundary())
         else:
             self._reset_reading(self._latest() if old_pos == CLOSED else old_pos)
-        self._write_info(sid=sid)
-        self._queue.append(self._ev(SessionChanged, f"start:{self.pid}", session_id=sid, change=changed))
+        self._write_info(sid=sid, model=self._model_body(spec.choice))
+        uid = f"attach:{secrets.token_hex(16)}" if adopted else f"start:{self.pid}"
+        self._queue.append(self._ev(SessionChanged, uid, session_id=sid, change=changed))
         return self._proc()
 
     def _proc(self) -> ProcRef:
-        return ProcRef(pid=self.pid, started=self.pstart, endpoint=f"http://127.0.0.1:{self.port}",
-                       output_file=str(self.dir / "server.log"), stream=self.sid, read_pos=self._anchor)
+        self.proc = ProcRef(pid=self.pid, started=self.pstart, endpoint=f"http://127.0.0.1:{self.port}",
+                            output_file=str(self.dir / "server.log"), stream=self.sid, read_pos=self._anchor)
+        return self.proc
 
     def _model_body(self, choice: Choice) -> Dict[str, Any]:
         m: Dict[str, Any] = {"id": choice.model, "providerID": choice.provider}
@@ -408,6 +429,22 @@ class OpenCodeAdapter(BaseAdapter):
         if (spec.choice.options or {}).get("archived", True):  # kept out of the user's own session list, as today
             self._call("PATCH", f"/api/session/{sid}", {"archived": True})
         return sid
+
+    def session_model(self, target: Choice) -> str:
+        """Verify a reopened session selection. Its first reply is verified separately from the transcript."""
+        if not self.attached or self.legacy:
+            return ""
+        try:
+            status, info = self._call("GET", f"/api/session/{self.sid}")
+        except AdapterError:
+            return ""
+        row = (info or {}).get("data") or {}
+        if status != 200 or row.get("id") != self.sid:
+            return ""
+        model = row.get("model") or {}
+        if (model.get("variant") or "default") != (target.effort or "default"):
+            return ""
+        return "/".join(x for x in (model.get("providerID"), model.get("id")) if x)
 
     def _set_model(self, sid: str, session: Any, choice: Choice) -> None:
         """Switch the session's model if it differs. The call accepts anything: only a turn proves the choice."""
@@ -441,8 +478,10 @@ class OpenCodeAdapter(BaseAdapter):
         recs = self._records(0, strict=False, pages=3) or []
         active = False
         try:
-            status, data = self._call("GET", "/api/session/active")
-            active = status == 200 and self.sid in ((data or {}).get("data") or {})
+            path = "/session/status" if self.legacy else "/api/session/active"
+            status, data = self._call("GET", path)
+            if status == 200 and isinstance(data, dict):
+                active = self.sid in (data if self.legacy else (data.get("data") or {}))
         except AdapterError:
             pass
         for r in reversed(recs):
@@ -451,9 +490,10 @@ class OpenCodeAdapter(BaseAdapter):
         return ""
 
     def reconnect(self, proc: ProcRef) -> bool:
+        self.proc = proc
         self.dir = Path(proc.output_file).parent
         info = self._read_info()
-        self.agent, self.cwd, self.pid, self.pstart = info.get("agent", ""), info.get("cwd", ""), proc.pid, proc.started
+        self.agent, self.cwd, self.pid, self.pstart = info.get("agent") or self.dir.name, info.get("cwd", ""), proc.pid, proc.started
         self._reset_reading(proc.read_pos or "")
         self.sid = proc.stream
         self.popen, self._queue = None, []
@@ -488,9 +528,18 @@ class OpenCodeAdapter(BaseAdapter):
                 system = ""
             if system:
                 text = f"<system_instructions>\n{system}\n</system_instructions>\n\n{text}"
-        status, data = self._call("POST", f"/api/session/{self.sid}/prompt",
-                                  {"id": "msg_" + message_id, "text": text, "delivery": "steer"})
-        if status != 200:
+        if self.legacy:
+            model = self._read_info().get("model") or {}
+            body = {"messageID": "msg_" + message_id, "parts": [{"type": "text", "text": text}]}
+            if model.get("id"):
+                body["model"] = {"providerID": model["providerID"], "modelID": model["id"]}
+            if model.get("variant"):
+                body["variant"] = model["variant"]
+            status, data = self._call("POST", f"/session/{self.sid}/prompt_async", body)
+        else:
+            status, data = self._call("POST", f"/api/session/{self.sid}/prompt",
+                                      {"id": "msg_" + message_id, "text": text, "delivery": "steer"})
+        if status not in ((200, 204) if self.legacy else (200,)):
             raise _fail(status, data, "send")
         if pending:
             self._write_info(system_pending=False)
@@ -500,15 +549,20 @@ class OpenCodeAdapter(BaseAdapter):
         if not (self.sid and self.attached):
             return None
         try:
-            status, _ = self._call("GET", f"/api/session/{self.sid}/message/msg_{message_id}")
+            prefix = "" if self.legacy else "/api"
+            status, data = self._call("GET", f"{prefix}/session/{self.sid}/message/msg_{message_id}")
             if status == 200:
-                return True
+                return isinstance(data, dict) or None
+            if self.legacy:
+                return False if status == 404 else None
             status, data = self._call("GET", f"/api/session/{self.sid}/inbox")
         except AdapterError:
             return None
         if status != 200:
             return None if status >= 500 else False
-        return any(i.get("id") == "msg_" + message_id for i in (data or {}).get("data") or [])
+        if not isinstance(data, dict):  # this build cannot tell us if the prompt is still queued
+            return None
+        return any(i.get("id") == "msg_" + message_id for i in data.get("data") or [])
 
     # ------------------------------------------------------------------------------------------------ reading
 
@@ -519,6 +573,13 @@ class OpenCodeAdapter(BaseAdapter):
 
     def events(self) -> Iterator[AgentEvent]:
         out, self._queue = self._queue, []
+        try:
+            failure = self._compact_errors.get_nowait()
+        except Empty:
+            pass
+        else:
+            out.append(self._ev(SessionChanged, "compact-failed:" + secrets.token_hex(8), session_id=self.sid,
+                                change=SessionChange.COMPACT_FAILED, detail=failure))
         if self._stopping:
             out += self._stop_events()
         elif self.attached and self.sid:
@@ -531,6 +592,10 @@ class OpenCodeAdapter(BaseAdapter):
         """An open turn that Orch closed: the position is CLOSED, so nothing before now is read again."""
         self._anchor, self._open = CLOSED, False
         return CLOSED
+
+    @property
+    def exited(self) -> bool:
+        return self._exit_reported
 
     def _exit_events(self) -> List[AgentEvent]:
         if self._exit_reported:
@@ -549,9 +614,10 @@ class OpenCodeAdapter(BaseAdapter):
         if self._open:
             ended = True
             out.append(self._ev(TurnEnded, f"end:exit:{self.pid}", self._close(), status=TurnStatus.ERROR,
-                                error=ErrorClass.TRANSIENT, detail="opencode server exited", session_id=self.sid))
+                                error=ErrorClass.TRANSIENT, detail="opencode server exited", session_id=self.sid,
+                                meta={"cli_exit": True}))
         out.append(self._ev(ProcessExited, f"exit:{self.pid}", self._anchor, detail="opencode server exited",
-                            reported=ended))
+                            reported=ended, interrupted_turn=ended))
         self.attached = False
         return out
 
@@ -602,6 +668,8 @@ class OpenCodeAdapter(BaseAdapter):
     def _records(self, since: int, strict: bool = True, pages: int = 100) -> Optional[List[Dict[str, Any]]]:
         """The session's records from `since` (ms) on, oldest first; None: no such session. Pages back until older than
         `since`; where that takes more than `pages` pages it raises (strict) instead of giving part of it."""
+        if self.legacy:
+            return self._legacy_records(since)
         recs: List[Dict[str, Any]] = []
         cursor, limit = "", 20
         for _ in range(pages):
@@ -624,6 +692,37 @@ class OpenCodeAdapter(BaseAdapter):
         recs.sort(key=_created)
         return [r for r in recs if _created(r) >= since]
 
+    def _legacy_records(self, since: int) -> Optional[List[Dict[str, Any]]]:
+        status, rows = self._call("GET", f"/session/{self.sid}/message")
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(rows, list):
+            raise _fail(status, rows, "read messages")
+        records = []
+        for row in rows:
+            info, parts = row["info"], row["parts"]
+            if info["role"] == "user":
+                if any(p.get("type") == "compaction" for p in parts):
+                    continue
+                records.append({"id": info["id"], "time": info["time"], "type": "user",
+                                "text": _text_of({"content": parts})})
+                continue
+            if info.get("summary"):
+                if completed := info["time"].get("completed"):
+                    records.append({"id": info["id"], "time": {"created": completed}, "type": "compaction",
+                                    "status": "failed" if info.get("error") else "completed"})
+                continue
+            records.append({"id": info["id"], "time": info["time"], "type": "assistant",
+                            "model": {"id": info["modelID"], "providerID": info["providerID"]},
+                            "content": [{**p, "name": p["tool"]} if p["type"] == "tool" else p for p in parts]})
+            completed = info["time"].get("completed")
+            err = info.get("error")
+            if completed and (err or info.get("finish") not in (None, "tool-calls", "unknown")):
+                error = {"type": err.get("name"), **(err.get("data") or {})} if err else None
+                records.append({"id": info["id"] + "-idle", "time": {"created": completed}, "type": "idle",
+                                "outcome": "failed" if err else "completed", "error": error})
+        return sorted((r for r in records if _created(r) >= since), key=_created)
+
     def _record(self, rec: Dict[str, Any]) -> List[Tuple[type, str, Dict[str, Any]]]:
         """The events one record gives; updates the reading state."""
         rid, kind = str(rec.get("id") or ""), rec.get("type")
@@ -642,9 +741,10 @@ class OpenCodeAdapter(BaseAdapter):
             return self._assistant(rec, rid)
         if kind == "idle":
             return self._idle(rec, rid)
-        if kind == "compaction" and rec.get("status") == "completed" and rid not in self._compacted:
+        if kind == "compaction" and rec.get("status") in ("completed", "failed") and rid not in self._compacted:
             self._compacted.add(rid)
-            return [(SessionChanged, f"compact:{rid}", {"session_id": self.sid, "change": SessionChange.COMPACTED})]
+            change = SessionChange.COMPACTED if rec["status"] == "completed" else SessionChange.COMPACT_FAILED
+            return [(SessionChanged, f"compact:{rid}", {"session_id": self.sid, "change": change})]
         return []
 
     def _begin(self, rid: str, ids: Tuple[str, ...]) -> List[Tuple[type, str, Dict[str, Any]]]:
@@ -698,7 +798,7 @@ class OpenCodeAdapter(BaseAdapter):
             self._texts[rid] = text
         done = self._asst.get(rid, 0)
         if len(text) > done:
-            made.append((Text, f"text:{rid}:{len(text)}", {"text": text[done:]}))
+            made.append((Text, f"text:{rid}:{len(text)}", {"text": text[done:], "block_id": rid}))
             self._asst[rid] = len(text)
         return made
 
@@ -783,18 +883,23 @@ class OpenCodeAdapter(BaseAdapter):
     def _family(self) -> set:
         """The session and the child sessions of its subagents."""
         fam = {self.sid}
-        status, data = self._call("GET", f"/api/experimental/job?sessionID={quote(self.sid)}&descendants=true")
-        for j in (data or {}).get("data") or [] if status == 200 else []:
+        for j in self._job_records(descendants=True):
             fam |= {j.get("sessionID"), j.get("childSessionID")}
         return fam
 
     def _answer_requests(self) -> None:
         """Answer what still asks, as `opencode run` does: allow once when auto, else reject; cancel question forms."""
+        if self.legacy:
+            self._answer_legacy_requests()
+            return
         status, data = self._call("GET", "/api/permission/request")
         asks = (data or {}).get("data") or [] if status == 200 else []
-        status, data = self._call("GET", "/api/form")
-        forms = (data or {}).get("data") or [] if status == 200 else []
-        if not (asks or forms):
+        status, data = self._call("GET", "/api/question/request")
+        questions_supported = status == 200 and isinstance(data, dict)
+        if not questions_supported:
+            status, data = self._call("GET", "/api/form")
+        questions = data.get("data") or [] if status == 200 and isinstance(data, dict) else []
+        if not (asks or questions):
             return
         fam = self._family()
         for r in asks:
@@ -802,10 +907,28 @@ class OpenCodeAdapter(BaseAdapter):
                 body: Dict[str, Any] = {"decision": "once"} if self.auto else \
                     {"decision": "reject", "message": "Nobody is here to approve this: it was not allowed"}
                 self._call("POST", f"/api/session/{r['sessionID']}/permission/{r['id']}/reply", body)
-        for f in forms:
-            if f.get("sessionID") in fam:
+        for q in questions:
+            sid, qid = q.get("sessionID"), q["id"]
+            if sid not in fam:
+                continue
+            if questions_supported:
+                self._call("POST", f"/api/session/{sid}/question/{qid}/reject")
+            else:
                 msg = quote("Nobody is here to answer questions: decide on your own")
-                self._call("DELETE", f"/api/session/{f['sessionID']}/form/{f['id']}?message={msg}")
+                self._call("DELETE", f"/api/session/{sid}/form/{qid}?message={msg}")
+
+    def _answer_legacy_requests(self) -> None:
+        status, requests = self._call("GET", "/permission")
+        if status == 200 and isinstance(requests, list):
+            for request in requests:
+                if request.get("sessionID") == self.sid:
+                    self._call("POST", f"/permission/{request['id']}/reply",
+                               {"reply": "once" if self.auto else "reject"})
+        status, questions = self._call("GET", "/question")
+        if status == 200 and isinstance(questions, list):
+            for question in questions:
+                if question.get("sessionID") == self.sid:
+                    self._call("POST", f"/question/{question['id']}/reject")
 
     # -------------------------------------------------------------------------------------------------- jobs
 
@@ -823,15 +946,26 @@ class OpenCodeAdapter(BaseAdapter):
         d = (data or {}).get("data") if isinstance(data, dict) else None
         return d if status == 200 and isinstance(d, dict) else None
 
+    def _job_records(self, descendants: bool = False) -> List[Dict[str, Any]]:
+        if self.legacy:
+            return []
+        path = f"/api/experimental/job?sessionID={quote(self.sid)}"
+        if descendants:
+            path += "&descendants=true"
+        status, data = self._call("GET", path)
+        # OpenCode builds without the experimental endpoint serve the web app for this path.
+        if status == 404 or (status == 200 and isinstance(data, str) and data.lstrip().startswith("<!doctype html>")):
+            return []
+        if status != 200 or not isinstance(data, dict):
+            raise _fail(status, data, "job list")
+        return data.get("data") or []
+
     def _running_jobs(self) -> List[Job]:
         """The session's running jobs. A shell job is checked with GET /api/shell/{id} (a dead server leaves ghosts in
         the list); a subagent job runs while its child session is active."""
-        status, data = self._call("GET", f"/api/experimental/job?sessionID={quote(self.sid)}")
-        if status != 200:
-            raise _fail(status, data, "job list")
         active: Optional[set] = None
         jobs: List[Job] = []
-        for j in (data or {}).get("data") or []:
+        for j in self._job_records():
             if j.get("sessionID") != self.sid or j.get("status") != "running":
                 continue
             kind = j.get("kind")
@@ -947,6 +1081,32 @@ class OpenCodeAdapter(BaseAdapter):
         if not (self.sid and self.attached) or self._open:
             return False
         try:
+            if self.legacy:
+                model = self._read_info().get("model") or {}
+                provider, name = model.get("providerID"), model.get("id")
+                if not (provider and name):
+                    status, rows = self._call("GET", f"/session/{self.sid}/message")
+                    if status != 200 or not isinstance(rows, list):
+                        return False
+                    last = next((r["info"] for r in reversed(rows) if r["info"].get("modelID")
+                                 and r["info"].get("providerID")), {})
+                    provider, name = last.get("providerID"), last.get("modelID")
+                if not (provider and name):
+                    return False
+                # This API answers only once the summary finishes. Poll its transcript for completion
+                # so reconnecting Orch also sees the result. Keep a transport rejection scoped to this session.
+                path = f"/session/{self.sid}/summarize"
+                body = {"providerID": provider, "modelID": name, "auto": False}
+                def summarize(port, pw, cwd, errors):
+                    try:
+                        code, result = _request(port, pw, cwd, "POST", path, body, timeout=600)
+                        if code != 200 or result is not True:
+                            errors.put("OpenCode declined the summary request.")
+                    except AdapterError as exc:
+                        errors.put(str(exc))
+                threading.Thread(target=summarize, args=(self.port, self.pw, self.cwd, self._compact_errors),
+                                 daemon=True).start()
+                return True
             status, _ = self._call("POST", f"/api/session/{self.sid}/compact", {})
         except AdapterError:
             return False
@@ -964,11 +1124,14 @@ class OpenCodeAdapter(BaseAdapter):
                   f"http://127.0.0.1:{port} --session {shlex.quote(session.session_id)}")
         return ["sh", "-c", script]
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
         if not (self.attached and self.sid == session.session_id):
-            return []
+            return None
         said: List[Said] = []
-        for r in self._records(int(since * 1000), strict=False) or []:
+        records = self._records(int(since * 1000))
+        if records is None:
+            return None
+        for r in records:
             if _created(r) / 1000.0 <= since:
                 continue
             if r.get("type") == "user":

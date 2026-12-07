@@ -272,7 +272,7 @@ class SwitchStep(_Str):
     TESTING = "testing"  # engine: smoke-test `target`, then report SmokeResult
     HANDOVER = "handover"  # no effect; recovery has asked `handover_by` (agent id, or USER for a gate) with a Send
     OPENING = "opening"  # engine: stop the old CLI, start `target` on `new` (None: new session); SessionChanged or
-    #                      ProcessExited / AgentFailed follows. From here on the switch cannot be replaced.
+    #                      ProcessExited / AgentFailed follows. Further choices queue until this switch and turn finish.
     #                      TESTING and OPENING always call models.resolve: a stored choice has no keys
     CONFIRMING = "confirming"  # no effect; the first message went out, its answer decides
     DONE = "done"  # store: target becomes `choice`, its session the current one, `switch` becomes None
@@ -285,6 +285,7 @@ class SessionChange(_Str):
     RESUMED = "resumed"  # opened as asked (proves nothing yet: a rejection follows as LOST)
     DIFFERENT = "different"  # the CLI returned another session than asked (SES-2); before that turn's TurnStarted
     LOST = "lost"  # the CLI rejected the session or its history (SES-2)
+    COMPACT_FAILED = "compact_failed"  # session retained; the CLI could not summarize it
     COMPACTED = "compacted"  # same id, summarised: what was given before is gone (PRM-5, 9)
 
 
@@ -368,6 +369,8 @@ class TextKey(_Str):
     # discussion and terminal
     DISCUSSION_APPLY = "discussion_apply"
     # reminder lines (one short line each, PRM-3)
+    REM_REVIEW_NEXT = "rem_review_next"
+    REM_TEAM_STATUS = "rem_team_status"
     REM_WORKER_LINE = "rem_worker_line"  # one per worker: status, assignment, unanswered report, idle since, failed
     REM_WORKERS = "rem_workers"  # how many are available; split only independent parts (WRK-9)
     REM_JOB_UPDATE = "rem_job_update"  # critic receiving an intermediate worker report
@@ -465,6 +468,8 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     TextKey.MONITOR_REPORT: ("worker", "health", "minutes"),
     TextKey.DISCUSSION_APPLY: ("request", "milestone_change"),  # request: the user's own words with Apply, or "";
     #   milestone_change: True when the discussion wanted one, so a reply after a later question is still read as a change
+    TextKey.REM_REVIEW_NEXT: (),
+    TextKey.REM_TEAM_STATUS: ("path",),
     TextKey.REM_WORKER_LINE: ("worker", "status", "assignment", "open_report", "idle_since", "jobs", "pair"),
     #   pair: {id, status, open_report} of the worker's own critic, or {}
     TextKey.REM_WORKERS: ("workers",),
@@ -596,6 +601,7 @@ class SessionRef:
     # [engine] what this session was shown -> digest, e.g. {"golden": "ab12", "review": "1"}; where only changed items
     # are to be shown, one entry per item ({"item:<id>": digest}). From Message.given when taken; emptied on COMPACTED
     given: Dict[str, str] = field(default_factory=dict)
+    compacted_at: float = 0.0  # last confirmed compaction, cleared when work or another compaction starts
 
 
 @dataclass
@@ -724,6 +730,11 @@ class RetryState:
     why: str = ""  # the provider's message, redacted
     turn: str = ""  # the unfinished turn, for Message.continues
     tried: List[str] = field(default_factory=list)  # Choice.label of the choices that failed
+    repair_id: str = ""  # identifies the route probe, including across controller restarts
+    repair_stage: str = ""  # probe, verified (waiting for idle), or session
+    repair_message: str = ""  # the one saved-session attempt after a successful probe
+    cli_resume: bool = False  # retry the saved session after a confirmed CLI exit
+    awaiting_reply: bool = False  # a retry was dispatched and its answer deadline is running
 
 
 @dataclass
@@ -749,6 +760,21 @@ class Switch:
     unfinished: List[str] = field(default_factory=list)  # message ids to send again after it
     turn: str = ""  # the unfinished turn, for Message.continues
     error: str = ""
+    checked_at: float = 0.0  # last check against the attached backend
+    trigger_error: str = ""  # original reason for falling back survives failed backup probes
+
+    @property
+    def probe_key(self) -> str:
+        return f"{self.created}/{self.step_at}/{self.command_id}"
+
+
+@dataclass
+class ModelChange:
+    at: float
+    model: str
+    reason: str
+    detail: str = ""
+    returned: bool = False
 
 
 @dataclass
@@ -784,6 +810,10 @@ class Agent:
     last_smoke: float = 0.0  # [engine] last smoke test (REC-6)
     stopped_by_user: bool = False  # [engine] SIL-1, REC-9
     discussion_end_notice: str = ""  # end command id until the manager takes the reminder
+
+    queued_model: Optional[Choice] = None
+    model_history: List[ModelChange] = field(default_factory=list)
+    route_digest: str = ""  # hash of the effective connection settings, never the credentials
 
     @property
     def session(self) -> Optional[SessionRef]:
@@ -1137,9 +1167,10 @@ class Snapshot:
         a, t = self.agents[agent], self.turns.get(agent)
         if not a.is_open:
             return AgentStatus.CLOSED
-        if a.failed_why:
+        writing = t is not None and t.status == TurnStatus.RUNNING
+        if a.failed_why and (not writing or HoldReason.SEND_FAILED in a.holds):
             return AgentStatus.FAILED
-        if t is not None and t.status == TurnStatus.RUNNING:
+        if writing:
             return AgentStatus.WRITING
         return AgentStatus.WAITING_JOB if self.running_jobs(agent) else AgentStatus.IDLE
 
@@ -1151,13 +1182,37 @@ class Snapshot:
         return not (writing or self.open_jobs(agent)
                     or any(m.recipient == agent and m.open and m.sent_at for m in self.messages.values()))
 
+    def compact_unavailable(self, agent: str) -> str:
+        a = self.agents.get(agent)
+        if not a or not a.is_open or not a.proc or not a.session:
+            return "An open agent session is required."
+        if not a.caps.compacts:
+            return "This CLI connection does not support context compaction."
+        if (a.status != AgentStatus.IDLE or a.holds or a.retry or a.switch or a.stopped_by_user
+                or agent in self.terminals or not self.settled(agent)):
+            return "Available when the agent is idle and its session is free."
+        return ""
+
     def can_retry(self, agent: str) -> bool:
         a = self.agents.get(agent)
         t = self.turns.get(agent)
         return bool(a and a.is_open and a.failed_why and HoldReason.SEND_FAILED in a.holds
-                    and not a.switch and not a.stopped_by_user and agent not in self.terminals
+                    and not a.switch and not (a.retry and a.retry.repair_stage)
+                    and not a.stopped_by_user and agent not in self.terminals
                     and not ({HoldReason.TERMINAL, HoldReason.STOPPED} & set(a.holds))
                     and not self.running_jobs(agent) and not (t and t.status == TurnStatus.RUNNING))
+
+    def can_retry_now(self, agent: str) -> bool:
+        a = self.agents.get(agent)
+        if not a or not a.is_open or a.failed_why or a.stopped_by_user or agent in self.terminals:
+            return False
+        r, turn = a.retry, self.turns.get(agent)
+        if (not r or r.until <= 0 or r.awaiting_reply or r.repair_stage
+                or not (r.attempt or r.cli_resume) or (r.cli_resume and a.proc)
+                or turn and turn.status == TurnStatus.RUNNING
+                or {HoldReason.TURN, HoldReason.TERMINAL, HoldReason.STOPPED} & set(a.holds)):
+            return False
+        return not a.switch or a.switch.step in (SwitchStep.OPENING, SwitchStep.CONFIRMING)
 
     def open_gates(self, answer_only: bool = False) -> List[Gate]:
         return [g for g in self.gates.values() if g.is_open and (g.is_answer_gate or not answer_only)]
@@ -1243,6 +1298,7 @@ class Text(AgentEvent):
     """Output, as a delta, for the live view; "" is bare progress (e.g. the CLI's own API retry). Progress: Text,
     ToolStart, ToolEnd may repeat and are not saved one by one. Store: last_output."""
     text: str = ""
+    block_id: str = ""  # deltas of one assistant message or content block
 
 
 @dataclass(frozen=True)
@@ -1317,12 +1373,13 @@ class ModelReported(AgentEvent):
 class ProcessExited(AgentEvent):
     """The CLI is gone (events() checks pid and start time). Reported once, also when it is found dead at reconnect; an
     open turn was ended by a TurnEnded just before (STOPPED if asked, else error).
-    Store: proc None if `stream` is still its stream; messages in doubt (see Sending). Engine: if a job was running,
-    JobsChecked(()) follows: the supervisor marks it lost and wakes the agent, recovery does nothing."""
+    Store: clear the matching process and check outstanding delivery. The engine reconciles background jobs,
+    and recovery can reopen a saved session after an unexpected exit."""
     exit_code: Optional[int] = None
     detail: str = ""
     asked: bool = False  # Orch or the user stopped it: not a failure
-    reported: bool = False  # the event before it already told the failure: recovery does nothing
+    reported: bool = False  # a preceding event described the failure
+    interrupted_turn: bool = False  # the local process death itself ended the turn
 
 
 @dataclass(frozen=True)
@@ -1365,6 +1422,7 @@ class SendFailed(EngineEvent):
     message_id: str = ""
     error: ErrorClass = ErrorClass.TRANSIENT
     detail: str = ""
+    dead_stream: str = ""  # confirmed dead before the adapter wrote the input
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1439,26 @@ class SmokeResult(EngineEvent):
     ok: bool = False
     why: str = ""
     error: Optional[ErrorClass] = None
+    repair_id: str = ""
+    switch_probe: Optional[str] = None  # older results have no scope, "" denotes a background probe
+
+    def applies_to(self, switch: Optional[Switch]) -> bool:
+        key = switch.probe_key if switch and switch.step == SwitchStep.TESTING else ""
+        return self.switch_probe is None or self.switch_probe == key
+
+
+@dataclass(frozen=True)
+class RouteChanged(EngineEvent):
+    digest: str = ""
+
+
+@dataclass(frozen=True)
+class SwitchSessionChecked(EngineEvent):
+    session_id: str = ""
+    model: str = ""
+    answered: bool = False
+    switch_created: float = 0.0
+    first_message: str = ""
 
 
 @dataclass(frozen=True)
@@ -1398,6 +1476,7 @@ class TerminalRead(EngineEvent):
     the user's lines. The terminal module records each reply in `said` with a ToUser; what the user said to a worker
     stays with it (the critic is not told)."""
     said: Tuple[Said, ...] = ()
+    opened: Optional[float] = None  # opening time of the terminal whose transcript was successfully read
 
 
 # ----------------------------------------------------------------------------------------------------- commands
@@ -1477,12 +1556,20 @@ class ChooseModel(UserCommand):
     backup: str = ""
     force: bool = False
     confirmed: bool = False
+    cancel_queued: bool = False
+
+
+@dataclass(frozen=True)
+class CompactWorker(UserCommand):
+    """Compact the selected agent’s current CLI session in place. The wire name is kept for existing boards."""
 
 
 @dataclass(frozen=True)
 class RetryAgent(UserCommand):
-    """Resume an exhausted agent on its currently selected model."""
+    """Retry queued work now, resume an exhausted agent, or test a repaired primary connection."""
     handler: ClassVar[str] = "recovery"
+    repaired: bool = False
+    retry_until: float = 0.0  # deadline shown on the card, for advancing that scheduled retry only
 
 
 @dataclass(frozen=True)
@@ -1766,6 +1853,21 @@ class Retry(Action):
 
 
 @dataclass(frozen=True)
+class QueueModel(Action):
+    emitters: ClassVar[Tuple[str, ...]] = ("models", "recovery")
+    agent: str = ""
+    target: Optional[Choice] = None
+
+
+@dataclass(frozen=True)
+class CheckSwitchSession(Action):
+    emitters: ClassVar[Tuple[str, ...]] = ("recovery",)
+    agent: str = ""
+    switch_created: float = 0.0
+    first_message: str = ""
+
+
+@dataclass(frozen=True)
 class StartSwitch(Action):
     """Store: replace a switch not yet OPENING, or clear it on explicit cancellation."""
     emitters: ClassVar[Tuple[str, ...]] = ("models", "recovery")
@@ -1793,6 +1895,14 @@ class RestartSession(Action):
 
 
 @dataclass(frozen=True)
+class CompactWorkerSession(Action):
+    emitters: ClassVar[Tuple[str, ...]] = ("engine",)
+    agent: str = ""
+    session_id: str = ""
+    command_id: str = ""
+
+
+@dataclass(frozen=True)
 class RefreshSession(Action):
     """Assumption 3, for a settled agent. Engine: if it still is, compact its session ("compact"; a new one if it
     cannot), or start a "new" one and send SESSION_FRESH. From compact() on it holds the agent (TURN) until
@@ -1808,6 +1918,7 @@ class SmokeTest(Action):
     emitters: ClassVar[Tuple[str, ...]] = ("recovery", "models")
     agent: str = ""
     choice: Choice = field(default_factory=Choice)
+    repair_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -1987,6 +2098,8 @@ class AgentSpec:
 class Adapter(Protocol):
     """One open CLI. No method blocks for long; errors are raised as base.AdapterError."""
     caps: Caps
+    proc: Optional[ProcRef]
+    exited: bool
 
     def start(self, spec: AgentSpec, session: Optional[SessionRef]) -> ProcRef:
         """Open the CLI on the session (None: a new one), in spec.cwd. First ends or joins a CLI an earlier start left
@@ -2027,8 +2140,8 @@ class Adapter(Protocol):
     def terminal_command(self, spec: AgentSpec, session: SessionRef) -> List[str]:
         """The command that opens this session for the user; needs no started adapter."""
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
-        """What was said in the session after `since` (TERM-2)."""
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
+        """What was said after `since` (TERM-2), or None if the transcript could not be read."""
 
     def catalog(self) -> List[ModelInfo]:
         """Models with their effort levels, where the CLI lists them; needs no started adapter."""
@@ -2275,12 +2388,17 @@ def public_state(snap: Snapshot, *, dashboard: bool = False) -> Dict[str, Any]:
         p["choice"], p["choices"] = a.choice.public(), [c.public() for c in a.choices]
         p["sessions"], p["proc"] = len(a.sessions), a.proc is not None
         p.pop("session_key")
+        p.pop("route_digest")
+        p["queued_model"] = a.queued_model.public() if a.queued_model else None
         p["waiting"] = len(snap.waiting_for(aid))
+        p["compacted_at"] = a.session.compacted_at if a.session else 0.0
+        p["compact_unavailable"] = snap.compact_unavailable(aid)
         p["can_retry"] = snap.can_retry(aid)
+        p["can_retry_now"] = snap.can_retry_now(aid)
         p["jobs"] = [j.id for j in snap.running_jobs(aid)]
         if a.switch:
             p["switch"] = {k: p["switch"][k] for k in ("reason", "forced", "step", "step_at", "created", "new_session",
-                                                       "handover_by", "error")}
+                                                       "handover_by", "error", "trigger_error")}
             p["switch"]["target"] = a.switch.target.public()
     for m in d["messages"].values():
         m.pop("rendered")

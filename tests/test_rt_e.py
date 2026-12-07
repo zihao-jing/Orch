@@ -297,6 +297,12 @@ class TestJobs(unittest.TestCase):
         snap.jobs["worker-1/j1"].fallback_sent, snap.jobs["worker-1/j1"].woke = False, True
         self.assertEqual(find(run_tick(snap), WakeWorker), [])
 
+    def test_job_wakeup_after_cli_resume_waits_only_for_the_process(self):
+        snap = snapshot(self.ended(), agent("worker-1", retry=RetryState(cli_resume=True), idle_since=T0 - 200))
+        assert_has(self, run_tick(snap), WakeWorker, key=TextKey.JOB_WAKEUP)
+        snap.agents["worker-1"].proc = None
+        assert_none(self, run_tick(snap), WakeWorker)
+
     def test_JOB_5_never_while_it_writes_or_is_held_or_failing(self):
         for kw in ({"status": "writing"}, {"holds": [HoldReason.TERMINAL]}, {"failed_why": "x"},
                    {"retry": RetryState()}, {"stopped_by_user": True}):

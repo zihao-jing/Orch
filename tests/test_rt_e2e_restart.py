@@ -1,5 +1,9 @@
+import os
+import subprocess
 import time
-from unittest.mock import patch
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 from rt_e2e_helpers import CRITIC, BACKUP, C, CLAUDE, LEAD, QUIET, W1, Reply, RuntimeCase, tell
 
@@ -9,6 +13,141 @@ class PowerLoss(BaseException):
 
 
 class TestRestart(RuntimeCase):
+    def test_cli_crash_resumes_original_session_before_any_backup(self):
+        self.add_agent(W1, backups=(BACKUP,))
+        self.settings.retries = 1
+        worker = self.cli(W1).script("Ready.", Reply(exit=134), "Finished after resuming.")
+        self.start()
+        self.chat(W1, "Establish session.")
+        self.advance(2)
+        sid = worker.session_id
+        self.chat(W1, "Continue the existing assignment.")
+        self.wait_for(lambda: len(worker.starts) == 2 and self.state.agents[W1].retry is None, "original session resumed")
+        self.assertEqual(worker.starts[-1][1].session_id, sid)
+        self.assertEqual(self.state.agents[W1].choice, CLAUDE)
+        self.assertEqual(worker.session_id, sid)
+        self.assert_received_once(W1, body="Continue the existing assignment.")
+        self.assert_received_once(W1, key=C.TextKey.RETRY_CONTINUE)
+        self.assertFalse(self.smoke)
+
+    @unittest.skipUnless(hasattr(os, "WNOWAIT") and hasattr(os, "waitid"), "requires observing an unreaped exit")
+    def test_reconnected_adapters_recognize_an_unreaped_process_exit(self):
+        from orch.runtime.adapters import agy, codex, opencode
+        from orch.runtime.adapters.base import running_process_start
+
+        with subprocess.Popen(["sleep", "60"]) as child:
+            try:
+                stamp = running_process_start(child.pid)
+                started = opencode._start_time(child.pid)
+                codex_cli = codex.CodexAdapter(self.clock)
+                opencode_cli = opencode.OpenCodeAdapter(self.clock)
+
+                def alive():
+                    return (agy._alive(child.pid, stamp), codex_cli._alive(child.pid, epoch=started),
+                            opencode_cli._live(child.pid, started))
+
+                self.assertEqual(alive(), (True, True, True))
+                child.terminate()
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                self.assertEqual(alive(), (False, False, False))
+            finally:
+                child.kill()
+
+    def test_recorded_exit_with_current_dead_claude_attachment(self):
+        from orch.runtime.adapters.claude import ClaudeAdapter
+        self.start()
+        self.chat(W1, "Establish session.")
+        self.advance(2)
+        proc = self.state.agents[W1].proc
+        ev = C.ProcessExited(W1, self.clock.now(), proc.stream, uid=f"exit:{proc.pid}", exit_code=134)
+        adapter = Mock(spec=ClaudeAdapter)
+        adapter.proc, adapter.exited = proc, True
+        adapter.events.return_value = [ev]
+        self.engine.adapters[W1] = adapter
+        uid = f"reconcile/{proc.started}/{ev.uid}"
+        self.engine.store._keys.update([ev.key, replace(ev, uid=uid).key, replace(ev, uid=uid + "/1").key])
+        self.engine._drain(W1, adapter)
+        self.assertIsNone(self.state.agents[W1].proc)
+        self.assertTrue(self.state.agents[W1].retry.cli_resume)
+        adapter.detach.assert_called_once()
+
+    def test_resume_dead_claude_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("claude")
+
+    def test_resume_dead_codex_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("codex")
+
+    def test_resume_dead_agy_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("agy")
+
+    def test_resume_dead_opencode_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("opencode")
+
+    def test_resume_dead_qoder_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("qoder")
+
+    def test_resume_dead_qwen_with_recorded_exit_and_queued_review(self):
+        self.check_recorded_exit("qwen")
+
+    def check_recorded_exit(self, backend):
+        from orch.runtime.adapters import make
+
+        # Keep the manager on a separate backend so only the critic uses the recovery fixture.
+        self.add_agent(LEAD, choice=replace(CLAUDE, backend="mock"))
+        self.add_agent(CRITIC, choice=replace(BACKUP, backend=backend))
+        critic = self.cli(CRITIC, backend).script(Reply("Checking.", jobs=["browser"]))
+        self.start()
+        self.chat(CRITIC, "Check the first revision.")
+        self.advance(2)
+        sid = critic.session_id
+        saved = self.state.agents[CRITIC].proc
+        directory = self.path / CRITIC
+        directory.mkdir()
+        proc = replace(saved, pid=2**30, endpoint=str(directory / "in"), output_file=str(directory / saved.stream))
+        # Recreate the saved run: the exit was recorded, but the old attachment and job survived.
+        self.engine._event(C.ProcessExited(CRITIC, self.clock.now(), proc.stream, uid=f"exit:{proc.pid}", asked=True))
+        self.engine.store.set_proc(CRITIC, proc)
+        critic.refuse_sends()
+        self.chat(CRITIC, "Review the updated viewer.")
+        self.engine.close()
+        critic.exit()
+        critic.flush()
+
+        reconnect = make(backend, self.clock)
+        factory = self.factories[backend]
+        self.factories[backend] = Mock(side_effect=[reconnect, factory()])
+        self.start(resume=True)
+        self.wait_for(lambda: len(critic.starts) == 2 and self.state.agents[CRITIC].retry is None,
+                      "critic resumed after its daemon disappeared")
+
+        self.assertEqual(critic.starts[-1][1].session_id, sid)
+        self.assertEqual(self.state.jobs[f"{CRITIC}/browser"].state, C.JobState.LOST)
+        self.assert_received_once(CRITIC, body="Review the updated viewer.", backend=backend)
+
+    def test_dead_cli_before_input_resumes_and_delivers_that_message_once(self):
+        from orch.runtime.adapters.base import ProcessNotRunning
+        self.add_agent(W1, backups=(BACKUP,))
+        worker = self.cli(W1)
+        self.start()
+        self.chat(W1, "Establish session.")
+        self.advance(2)
+        sid = worker.session_id
+        def die_before_write(*args):
+            worker.exit(134)
+            worker.flush()
+            raise ProcessNotRunning("the CLI is not running")
+        with patch.object(worker.owner, "send", side_effect=die_before_write):
+            self.chat(W1, "Run it once.")
+        a = self.state.agents[W1]
+        self.assertIsNone(a.proc)
+        self.assertTrue(a.retry.cli_resume)
+        self.restart()
+        self.wait_for(lambda: self.state.agents[W1].retry is None, "pending input completed")
+        self.assertEqual((len(worker.starts), worker.session_id), (2, sid))
+        self.assert_received_once(W1, body="Run it once.")
+        self.assertFalse(self.messages(W1, key=C.TextKey.RETRY_CONTINUE))
+        self.assertFalse(self.smoke)
+
     def run_send_crash(self, already_received):
         worker = self.cli(W1).script("Finished the write.")
         self.start()

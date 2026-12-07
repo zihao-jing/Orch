@@ -422,13 +422,14 @@ const ctx = {assert, $, clipboard, byText, click, lastPost, posts, gets, type, s
 
 SCENARIOS_JS = r"""
 global.SC = {
-  async board({assert, $, created, getState, refresh, byText, click}) {
+  async board({assert, $, created, getState, refresh, byText, click, lastPost}) {
     const t = $('team').textContent;
     assert.ok(t.includes('Worker 1') && t.includes('Writing'), t);       // UI-1: status of each agent
     assert.ok(t.includes('Waiting for job') || t.includes('Closed'), t);
     assert.ok($('title').textContent === 'demo');
     assert.ok(!created.has('IMG') && !created.has('SCRIPT'), 'no element made from text');
     const s = getState(), assignment = s.agents['worker-1'].assignment;
+    s.agents['worker-1'].compact_unavailable = '';
     s.messages[assignment.message_id] = {id: assignment.message_id, sender: 'critic', recipient: 'worker-1',
       seq: 10, created: s.now - 600, status: 'answered', body: 'Fix the parser.\n\nPreserve the last comparison in the report.'};
     await refresh();
@@ -443,9 +444,15 @@ global.SC = {
     assert.ok(panel.hidden, 'opening details leaves the sidebar folded');
     assert.ok($('dlg-b').textContent.includes('1.0 actual'), 'the model the CLI reports');
     for (const view of [card, $('dlg-b')]) {
+      const actions = view.all().find(el => el.className === 'agent-actions');
+      const labels = actions.children.map(el => el.textContent);
+      if (view === card) assert.ok(!labels.includes('Compact'));
+      else assert.strictEqual(labels[labels.indexOf('Model') + 1], 'Compact');
       const tag = view.all().find(el => el.className === 'assignment-tag');
       assert.ok(tag && tag.textContent === '→' && tag.attrs['aria-label'] === 'Last assignment');
     }
+    await click(byText($('dlg-b'), 'Compact'));
+    assert.deepStrictEqual([lastPost().type, lastPost().agent], ['CompactWorker', 'worker-1']);
     assert.ok($('dlg-b').textContent.includes('Preserve the last comparison in the report.'));
     await click(byText($('dlg-a'), 'Close'));
     assert.ok(!$('dlg').open);
@@ -598,12 +605,12 @@ global.SC = {
   async workerControls({assert, $, byText, click, lastPost}) {
     const card = $('team').all().filter(e => e.className.split(' ').includes('agent')).find(c => c.textContent.includes('Worker 1'));
     await click(byText(card, '…'));
-    await click(byText($('dlg-b'), 'Close worker')); assert.deepStrictEqual([lastPost().type, lastPost().agent], ['WorkerClose', 'worker-1']);
+    await click(byText($('dlg-b'), 'Close')); assert.deepStrictEqual([lastPost().type, lastPost().agent], ['WorkerClose', 'worker-1']);
     await click(byText($('dlg-a'), 'Close'));
     const card2 = $('team').all().filter(e => e.className.startsWith('agent')).find(c => c.textContent.includes('Worker 2'));
     await click(byText(card2, '…'));
     await click(byText($('dlg-b'), 'Reopen worker')); assert.strictEqual(lastPost().type, 'WorkerReopen');
-    await click(byText($('dlg-b'), 'Delete worker')); await click(byText($('dlg-a2'), 'Delete')); assert.strictEqual(lastPost().type, 'WorkerDelete');
+    await click(byText($('dlg-b'), 'Delete')); await click(byText($('dlg-a2'), 'Delete')); assert.strictEqual(lastPost().type, 'WorkerDelete');
   },
   async jobChoice({assert, $, byText, click, lastPost, posts, setReply}) {
     let n = 0;
@@ -611,7 +618,7 @@ global.SC = {
                             : {ok: true, shown: '', choices: [], data: {}});
     const card = $('team').all().filter(e => e.className.split(' ').includes('agent')).find(c => c.textContent.includes('Worker 1'));
     await click(byText(card, '…'));
-    await click(byText($('dlg-b'), 'Close worker'));
+    await click(byText($('dlg-b'), 'Close'));
     assert.ok($('dlg2').open && $('dlg-b2').textContent.includes('A job is running.'));
     await click(byText($('dlg-a2'), 'Stop it'));
     assert.strictEqual(posts.length, 2); assert.strictEqual(lastPost().jobs, 'stop');
@@ -686,18 +693,20 @@ global.SC = {
   async models({assert, $, click, byText, lastPost, type, getState, refresh}) {
     const agent = getState().agents['worker-1'];
     agent.status = 'idle';
-    agent.choice.model = 'qwen4-max'; agent.choice.provider = 'dashscope';
+    Object.assign(agent.choice, {backend: 'qoder', model: 'GLM-5.4', model_id: 'qoder.GLM-5.4', provider: ''});
+    getState().catalog.push({backend: 'qoder', model: 'GLM-5.4', id: 'qoder.GLM-5.4', efforts: ['high']});
     Object.assign(agent.choices[0], agent.choice);
-    agent.actual_model = 'live/doubao';
+    agent.actual_model = 'gmodel_latest';
     await refresh();
     const card = $('team').all().filter(e => e.className.split(' ').includes('agent')).find(c => c.textContent.includes('Worker 1'));
     await click(byText(card, '…'));
     await click(byText($('dlg-b'), 'Model'));
     assert.ok($('dlg').open); const body = $('dlg-b');
-    assert.strictEqual(card.all().find(e => e.className === 'model-name').textContent, 'doubao');
-    assert.ok(body.textContent.includes('Current model live/doubao') && body.textContent.includes('Switch to'));
+    assert.strictEqual(card.all().find(e => e.className === 'model-name').textContent, 'gmodel_latest');
+    assert.ok(body.textContent.includes('Selected model GLM-5.4') && body.textContent.includes('CLI reports gmodel_latest') && body.textContent.includes('Switch to'));
     assert.ok(body.textContent.includes('Alpha') && body.textContent.includes('Backups'));
     const sels = body.all().filter(e => e.tagName === 'SELECT'); assert.strictEqual(sels.length, 2, 'model and effort');
+    assert.strictEqual(sels[0].value, 'qoder.GLM-5.4');
     sels[0].value = 'beta'; sels[0].fire('change'); await new Promise(r => setTimeout(r, 5));
     const eff = body.all().filter(e => e.tagName === 'SELECT')[1]; eff.value = 'high'; eff.fire('change');
     await click(byText(body, 'Switch'));
@@ -716,11 +725,45 @@ global.SC = {
     a.status = 'idle'; a.holds = []; a.jobs = [];
     await refresh();
     assert.ok($('dlg-b').textContent.includes('Switch requested: Beta'));
-    for (const [step, label] of [['testing', 'Testing new model'], ['opening', 'Opening model session'], ['confirming', 'Confirming new model']]) {
+    for (const [step, label] of [['testing', 'Testing new model'], ['opening', 'Opening model session'], ['confirming', 'Session reopened · awaiting confirmation']]) {
       a.switch.step = step; await refresh();
       assert.ok($('team').textContent.includes(label) && $('dlg-b').textContent.includes(label + ': Beta'));
     }
-    a.switch = null; await refresh();
+    a.choice.model_id = 'removed-from-catalog'; await refresh();
+    const picker = $('dlg-b').all().find(e => e.tagName === 'SELECT');
+    assert.strictEqual(picker.value, '');
+    assert.ok(byText($('dlg-b'), 'Queue switch').disabled);
+    picker.value = 'beta'; picker.fire('change');
+    await click(byText($('dlg-b'), 'Queue switch'));
+    assert.strictEqual(lastPost().type, 'ChooseModel');
+    assert.strictEqual(lastPost().force, false);
+    a.queued_model = {model: 'astra'}; await refresh();
+    assert.ok($('team').textContent.includes('astra queued after the current turn'));
+    assert.ok(byText($('dlg-b'), 'Replace queued switch'));
+    await click(byText($('dlg-b'), 'Cancel queued switch'));
+    assert.strictEqual(lastPost().cancel_queued, true);
+    a.switch = null; a.queued_model = null;
+    const workerCard = () => $('team').all().find(e => e.className.split(' ').includes('agent') &&
+      e.textContent.includes('Worker 1'));
+    const stateLabel = () => workerCard().all().find(e => e.className === 'agent-state').textContent;
+    a.status = 'idle'; a.holds = ['turn']; await refresh();
+    assert.strictEqual(stateLabel(), 'Compacting');
+    a.holds = []; a.compacted_at = getState().now; await refresh();
+    assert.ok(stateLabel().startsWith('Compacted'));
+    a.compacted_at = 0;
+    a.status = 'writing'; a.actual_model = 'astra'; a.last_output = 0; a.writing_since = 0; await refresh();
+    assert.strictEqual(stateLabel(), 'Writing');
+    assert.strictEqual(workerCard().all().find(e => e.className === 'model-name').textContent, 'astra');
+    a.status = 'waiting_job'; a.jobs = ['worker-1/j7']; a.proc = true; await refresh();
+    assert.ok(stateLabel().includes('Waiting for job'));
+    a.proc = false; a.retry = {cli_resume: true, why: 'CLI process exited'}; await refresh();
+    assert.ok(stateLabel().includes('Resuming saved CLI session · job running'));
+    a.can_retry_now = true; a.retry.until = 12345; await refresh();
+    await click(byText(workerCard(), 'Retry now'));
+    assert.deepStrictEqual([lastPost().type, lastPost().agent, lastPost().retry_until], ['RetryAgent', 'worker-1', 12345]);
+    assert.ok(byText($('dlg-b'), 'Retry now'));
+    a.can_retry_now = false; await refresh();
+    assert.ok(!byText(workerCard(), 'Retry now'));
     assert.ok(!$('dlg-b').textContent.includes('Confirming new model'));
   },
   async teamFold({assert, $, click}) {
@@ -833,7 +876,7 @@ global.SC = {
     await settle();
     assert.deepStrictEqual(ids(), ['mu']);
     await click(byText($('who'), 'You'));
-    assert.ok($('messages').textContent.includes('No messages match.'));
+    assert.strictEqual($('messages').children.length, 0);
   },
   async answeredWithoutGates({assert, $, getState, refresh}) {
     const gates = getState().gates;
@@ -867,12 +910,39 @@ global.SC = {
     await click(byText($('oldnote'), 'Back to the current run'));
     assert.ok($('team').textContent.includes('Worker 1'));
   },
+  async firstTextFoldsInput({assert, $, click, sources, refresh, getState, setLiveReply}) {
+    const state = getState(), id = 'r001-t02-manager', agent = state.agents.manager;
+    agent.status = 'writing';
+    state.turns.manager = {id, status: 'running', started: state.now};
+    agent.last_output = state.now;
+    setLiveReply(() => ({items: [], more: false}));
+    await refresh();
+    await click($('talkbtn'));
+    const inputs = () => ['messages', 'talklog'].map(box => $(box).all().find(e => e.className === 'writing-input'));
+    const original = inputs();
+    assert.ok(original.every(e => e.open));
+    state.turns.manager.reported_model = 'model-a';
+    await refresh();
+    assert.ok(inputs().every((e, i) => e !== original[i] && e.open));
+    sources[0].l.live({data: JSON.stringify({agent: 'manager', turn: id, n: 1, k: 'text', s: 'First line'})});
+    assert.ok(inputs().every(e => !e.open));
+    // Browsers queue details toggle events, even for a row replaced before delivery.
+    original.forEach(e => e.fire('toggle'));
+    state.turns.manager.reported_model = 'model-b';
+    await refresh();
+    assert.ok(inputs().every(e => !e.open), 'a stale toggle must not reopen Input after the first line');
+    inputs()[0].open = true;
+    state.turns.manager.reported_model = 'model-c';
+    await refresh();
+    assert.deepStrictEqual(inputs().map(e => e.open), [true, false], 'preserve a manual reopen in its own view');
+  },
   async toolsInsideWriting({assert, $, sources, settle, refresh, getState, setLiveReply}) {
     const state = getState(), turn = 'r001-t02-manager';
     state.agents.manager.status = 'writing';
     state.turns.manager = {id: turn, status: 'running', started: state.now - 2};
     const event = (n, k, s, extra) => ({agent: 'manager', turn, n, at: state.now - 1, k, s, ...extra});
-    setLiveReply(() => ({items: [event(1, 'tool', 'Recorded read label')], more: false}));
+    state.agents.manager.last_output = state.turns.manager.started;
+    setLiveReply(() => ({items: [], more: false}));
     await refresh();
     const row = kind => $('messages').children.find(el => el.dataset.message === kind + ':' + turn);
     const tools = () => row('writing').all().filter(e => e.className === 'writing-tool-line');
@@ -881,7 +951,12 @@ global.SC = {
     assert.ok(input.open);
     assert.strictEqual(input.querySelector('pre').textContent, 'TURN INPUT\nSecond paragraph');
     assert.ok(row('writing').children[1].textContent.includes('Waiting for text'));
+    sources[0].l.live({data: JSON.stringify(event(1, 'tool', 'Recorded read label'))});
+    await settle();
+    assert.ok(!input.open, 'first tool folds the input');
     assert.deepStrictEqual(tools().map(e => e.attrs.title), ['Recorded read label']);
+    input.open = true;
+    input.fire('toggle');
     assert.ok(!$('team').all().some(el => el.tagName === 'BUTTON' && el.textContent === 'Activity'));
 
     const stream = (...args) => sources[0].l.live({data: JSON.stringify(event(...args))});
@@ -892,8 +967,17 @@ global.SC = {
     assert.deepStrictEqual(tools().map(e => e.attrs.title), ['Recorded read label', 'read: /tmp/the plan.md']);
     stream(4, 'text', 'Draft reply');
     await settle();
-    assert.ok(input.open, 'input stays readable while the reply streams');
+    assert.ok(input.open, 'the user can reopen input without later tokens folding it again');
     assert.strictEqual(row('writing').all().find(e => e.className === 'writing-text').textContent, 'Draft reply');
+    stream(5, 'tool', 'Shell', {call: 'Shell\n' + JSON.stringify({command: 'echo one\necho two'})});
+    stream(6, 'text', 'First ', {block_id:'a'});
+    stream(7, 'text', 'line\nSecond', {block_id:'a'});
+    stream(8, 'text', 'New paragraph', {block_id:'b'});
+    await settle();
+    assert.strictEqual(tools().at(-1).attrs.title, 'Shell: echo one\necho two');
+    const output = row('writing').all().find(e => e.className === 'writing-text');
+    assert.deepStrictEqual(output.children.map(el => el.textContent), ['Draft reply', 'First lineSecond', 'New paragraph']);
+    assert.strictEqual(output.children[1].all().filter(el => el.tagName === 'BR').length, 1);
   },
   async milestoneReviewTables({assert, $, refresh, getState}) {
     const state = getState();
@@ -943,6 +1027,7 @@ global.SC = {
     assert.strictEqual($('messages').children[0], row);
     assert.ok(row.children[0].textContent.includes('Writing'));
     assert.strictEqual(body().textContent, 'Draft plan');
+    assert.ok(!row.all().find(e => e.className === 'writing-input').open, 'loaded text folds the input');
     assert.ok(gets.includes('api/live?agent=manager&tail=500&before=5'));
     await click($('talkbtn'));
     const talkWriting = () => $('talklog').all().find(el => el.dataset.message === 'writing:' + turn);
@@ -953,6 +1038,7 @@ global.SC = {
     stream(line(6, ' evolving'));
     stream(line(7, 'tool label', {k: 'tool'}));
     await settle();
+    assert.ok(!talkWriting().all().find(e => e.className === 'writing-input').open);
     assert.strictEqual(writing(), row, 'streaming preserves the open row');
     assert.strictEqual(body().textContent, 'Draft plan evolving');
     assert.ok(row.textContent.includes('tool label'));
@@ -1195,6 +1281,9 @@ class TestSmoke(unittest.TestCase):
 
     def test_UI_6_old_runs_are_read_only(self):
         self.run_scenario("oldRuns")
+
+    def test_first_text_folds_input_across_row_replacement(self):
+        self.run_scenario("firstTextFoldsInput")
 
     def test_tools_stream_inside_the_writing_row(self):
         self.run_scenario("toolsInsideWriting")

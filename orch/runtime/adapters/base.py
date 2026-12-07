@@ -1,7 +1,9 @@
 """What every adapter shares: the base class with the answers of a CLI that can do nothing special, and two helpers."""
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import time
 from typing import Iterator, List, Optional
 
@@ -16,9 +18,23 @@ class AdapterError(Exception):
         self.error = error
 
 
+class ProcessNotRunning(AdapterError):
+    """The attached CLI is dead and this input was never written."""
+
+
 class SystemClock:
     def now(self) -> float:
         return time.time()
+
+
+def running_process_start(pid: int) -> str:
+    """The ps start time of a live process, in the format used by the saved pid files."""
+    try:
+        row = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5, env={**os.environ, "LC_ALL": "C"}).stdout.strip().split(None, 1)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return row[1] if len(row) == 2 and row[0][0] not in ("Z", "X") else ""
 
 
 def job_id(agent: str, cli_id: object) -> str:
@@ -48,6 +64,7 @@ class BaseAdapter:
     """Base of the adapters; a subclass overrides what its CLI can do and sets `caps` to match."""
 
     backend = ""
+    exited = False  # the current attachment has reported its terminal process exit
     caps = Caps()
 
     def __init__(self, clock: Clock):
@@ -88,8 +105,8 @@ class BaseAdapter:
     def terminal_command(self, spec: AgentSpec, session: SessionRef) -> List[str]:
         raise AdapterError("no terminal for this CLI", ErrorClass.OTHER)
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
-        return []
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
+        return None
 
     def catalog(self) -> List[ModelInfo]:
         return []

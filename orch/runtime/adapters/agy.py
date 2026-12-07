@@ -32,7 +32,7 @@ from ..contracts import (USER, AgentEvent, AgentSpec, Caps, Clock, ErrorClass, J
                          JobState, ModelInfo, ModelReported, ProcRef, ProcessExited, Said, SessionChange,
                          SessionChanged, SessionRef, Text, ToolEnd, ToolStart, TurnEnded, TurnStarted, TurnStatus,
                          redact)
-from .base import AdapterError, BaseAdapter, classify_error, job_id
+from .base import AdapterError, ProcessNotRunning, BaseAdapter, classify_error, job_id, running_process_start
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _TAIL = 2000  # bytes of stderr kept for a failure's detail
@@ -45,18 +45,8 @@ _REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
 _SYSTEM = re.compile(r"\A<system_instructions>.*?</system_instructions>\n*", re.S)
 
 
-def _lstart(pid: int) -> str:
-    """The process start time as ps prints it: with the pid, it identifies the process (pid reuse)."""
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             env={**os.environ, "LC_ALL": "C"}).stdout
-    except OSError:
-        return ""
-    return out.strip()
-
-
 def _alive(pid: int, lstart: str) -> bool:
-    return bool(pid) and bool(lstart) and _lstart(pid) == lstart
+    return bool(pid) and bool(lstart) and running_process_start(pid) == lstart
 
 
 def _epoch_lstart(lstart: str) -> float:
@@ -86,7 +76,7 @@ def _kill_group(pid: int, popen: Optional[subprocess.Popen]) -> None:
     for _ in range(50):
         if popen is not None and popen.poll() is not None:
             return
-        if popen is None and not _lstart(pid):
+        if popen is None and not running_process_start(pid):
             return
         time.sleep(0.1)
     send(signal.SIGKILL)
@@ -200,7 +190,7 @@ class AgyAdapter(BaseAdapter):
         finally:
             os.close(fin)
         self.fifo_in = os.open(fifo, os.O_RDWR)
-        self.popen, self.pid, self.lstart = popen, popen.pid, _lstart(popen.pid)
+        self.popen, self.pid, self.lstart = popen, popen.pid, running_process_start(popen.pid)
         with open(os.path.join(d, "pid"), "w") as f:
             f.write(f"{self.pid}\n{self.lstart}\n")
         self.agent, self.system, self.joined = spec.agent, spec.system_prompt, True
@@ -209,10 +199,12 @@ class AgyAdapter(BaseAdapter):
         self.need_system = bool(spec.system_prompt) and session is None
         self._forget()
         self.out_path, self.err_path, self.stream, self.off = out_path, err_path, name, 0
-        return ProcRef(pid=self.pid, started=self.clock.now(), endpoint=fifo, output_file=out_path, stream=name,
-                       read_pos="0")
+        self.proc = ProcRef(pid=self.pid, started=self.clock.now(), endpoint=fifo, output_file=out_path,
+                            stream=name, read_pos="0")
+        return self.proc
 
     def reconnect(self, proc: ProcRef) -> bool:
+        self.proc = proc
         d = os.path.dirname(proc.endpoint)
         pid, lstart = self._read_pid(d)
         self.agent = os.path.basename(d)  # run_dir/cli/<agent>/in.fifo
@@ -271,8 +263,7 @@ class AgyAdapter(BaseAdapter):
                 args += ["--model", model]
             if effort:
                 args += ["--effort", effort]
-        if o.get("mode"):
-            args += ["--mode", str(o["mode"])]
+        args += ["--mode", str(o.get("mode") or "accept-edits")]
         if o.get("sandbox"):
             args.append("--sandbox")
         if o.get("dangerously_skip_permissions"):  # only when the agent's own configuration sets it
@@ -296,8 +287,10 @@ class AgyAdapter(BaseAdapter):
         self.queue.append(message_id)
 
     def _write(self, text: str) -> None:
-        if not self.joined or self.fifo_in is None or not self._alive_now():
-            raise AdapterError("the CLI is not running")
+        if not self.joined or self.fifo_in is None:
+            raise AdapterError("not connected")
+        if not self._alive_now():
+            raise ProcessNotRunning("the CLI is not running")
         line = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
         try:
             os.write(self.fifo_in, (line + "\n").encode("utf-8"))
@@ -352,8 +345,10 @@ class AgyAdapter(BaseAdapter):
         except OSError:
             data = b""
         pos = self.off
-        for raw in data.split(b"\n")[:-1]:  # complete lines only
-            start, pos = pos, pos + len(raw) + 1
+        for raw in data.splitlines(keepends=True):
+            if alive and not raw.endswith(b"\n"):
+                break  # the process may still finish this record
+            start, pos = pos, pos + len(raw)
             try:
                 rec = json.loads(raw.decode("utf-8", "replace"))
             except ValueError:
@@ -367,7 +362,7 @@ class AgyAdapter(BaseAdapter):
                 yield kind(agent=self.agent, at=self.clock.now(), stream=self.stream,
                            pos=str(pos if last else start), uid=f"{start}:{i}", **kw)
         yield from self._transcript_events()
-        if not alive and self.off >= self._size() and not self.exited:
+        if not alive and not self.exited:
             self.exited = True
             yield from self._exit_events()
 
@@ -379,26 +374,23 @@ class AgyAdapter(BaseAdapter):
         return rec.get("event") == "step_update" and s.get("state") == "DONE" and s.get("step_type") in (
             "tool", "system_message")
 
-    def _size(self) -> int:
-        try:
-            return os.path.getsize(self.out_path)
-        except OSError:
-            return 0
-
     def _exit_events(self) -> Iterator[AgentEvent]:
         rc = self.popen.returncode if self.popen is not None else None
         detail = redact(_tail(self.err_path))
         now, uid = self.clock.now(), f"exit:{self.pid}"
         failed = self.turn_open and not self.stopping
+        interrupted = False
         if self.turn_open:
             self.turn_open = False
             if self.stopping:
                 yield TurnEnded(self.agent, now, self.stream, "", uid + ":turn", status=TurnStatus.STOPPED)
             else:
+                error = classify_error(detail)
+                interrupted = error in (ErrorClass.TRANSIENT, ErrorClass.OTHER)
                 yield TurnEnded(self.agent, now, self.stream, "", uid + ":turn", status=TurnStatus.ERROR,
-                                error=classify_error(detail), detail=detail)
+                                error=error, detail=detail, meta={"cli_exit": interrupted})
         yield ProcessExited(self.agent, now, self.stream, "", uid, exit_code=rc, detail=detail,
-                            asked=self.stopping, reported=failed)
+                            asked=self.stopping, reported=failed, interrupted_turn=interrupted)
 
     def _parse(self, rec: Dict[str, Any]) -> List[Tuple[type, Dict[str, Any]]]:
         ev = rec.get("event")
@@ -425,16 +417,25 @@ class AgyAdapter(BaseAdapter):
             conv = str(r.get("conversation_id") or self.conv)
             if self.compacting:
                 self.compacting = False
-                return [(SessionChanged, {"session_id": conv, "change": SessionChange.COMPACTED})]
+                change = SessionChange.COMPACTED if r.get("status") == "SUCCESS" else SessionChange.COMPACT_FAILED
+                return [(SessionChanged, {"session_id": conv, "change": change})]
             self.turn_open = False
             meta = {k: r[k] for k in ("usage", "num_turns", "duration_seconds") if k in r}
             text = str(r.get("response") or "")
             if r.get("status") == "SUCCESS":
+                if not text.strip() and r.get("denied_actions"):
+                    names = [d.get("action") for d in r["denied_actions"] if isinstance(d, dict)]
+                    meta["denied_tools"] = sorted({n for n in names if isinstance(n, str)
+                                                   and re.fullmatch(r"[\w.-]{1,80}", n)}) or ["tool action"]
                 return [(TurnEnded, {"text": text, "status": TurnStatus.OK, "session_id": conv, "meta": meta})]
             err = str(r.get("error") or "")
             if self.stopping or r.get("finished_reason") == "interrupted" or "context canceled" in err:
                 return [(TurnEnded, {"text": text, "status": TurnStatus.STOPPED, "session_id": conv, "meta": meta})]
-            return [(TurnEnded, {"text": text, "status": TurnStatus.ERROR, "error": classify_error(err),
+            # agy looks the model up in a list it fetches from the provider; when that fetch times out it says the
+            # model is unknown, so the same model may well answer on a retry
+            unknown_model = "not recognized as a known model" in err
+            return [(TurnEnded, {"text": text, "status": TurnStatus.ERROR,
+                                 "error": ErrorClass.TRANSIENT if unknown_model else classify_error(err),
                                  "detail": redact(err), "session_id": conv, "meta": meta})]
         return []
 
@@ -452,7 +453,7 @@ class AgyAdapter(BaseAdapter):
         if self.compacting:
             return []
         if kind == "agent_response" and s.get("text_delta"):
-            return [(Text, {"text": str(s["text_delta"])})]
+            return [(Text, {"text": str(s["text_delta"]), "block_id": idx})]
         if kind == "tool":
             name, info = str(s.get("tool_name", "")), s.get("tool_info") or {}
             if state == "ACTIVE":
@@ -567,7 +568,7 @@ class AgyAdapter(BaseAdapter):
         """Interactive agy on the conversation; Orch's process closes first (one process per conversation)."""
         return [str(spec.choice.options.get("executable") or "agy")] + self._args(spec.choice, session, True)
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
         """The user's lines and the agent's replies after `since`, from agy's transcript (seconds only)."""
         path = self._transcript_path(session.session_id, full=False)
         said: List[Said] = []
@@ -575,7 +576,7 @@ class AgyAdapter(BaseAdapter):
             with open(path, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
         except OSError:
-            return said
+            return None
         for line in lines:
             try:
                 step = json.loads(line)

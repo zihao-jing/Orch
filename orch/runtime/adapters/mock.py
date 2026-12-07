@@ -230,11 +230,11 @@ class MockCLI:
         self._pending.clear()
         if was_open:
             self._record(TurnEnded(self.agent, status=TurnStatus.STOPPED if asked else TurnStatus.ERROR, detail=detail,
-                                   error=None if asked else ErrorClass.TRANSIENT, session_id=self.session_id), now)
+                                   error=None if asked else ErrorClass.TRANSIENT, session_id=self.session_id, meta={"cli_exit": True}), now)
         self.alive = self._busy = False
         self.jobs.clear()
         self._record(ProcessExited(self.agent, exit_code=code, detail=detail, asked=asked,
-                                   reported=was_open and not asked), now)
+                                   reported=was_open and not asked, interrupted_turn=was_open and not asked), now)
 
     def _start(self, spec: AgentSpec, session: Optional[SessionRef]) -> ProcRef:
         self.flush()

@@ -25,15 +25,18 @@ import socket
 import struct
 import subprocess
 import time
+import uuid
 from collections import deque
 from typing import Any, Deque, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..contracts import (AgentEvent, AgentSpec, Caps, Choice, Clock, ErrorClass, Job, JobEnded, JobStarted, JobState,
                          ModelInfo, ModelReported, ProcRef, ProcessExited, Received, Said, SessionChange,
                          SessionChanged, SessionRef, Text, ToolEnd, ToolStart, TurnEnded, TurnStarted, TurnStatus, USER)
-from .base import AdapterError, BaseAdapter, classify_error, job_id
+from ..models import same_model
+from .base import AdapterError, BaseAdapter, classify_error, job_id, running_process_start
 
 UNLOAD_SECS = 31536000  # thread_unload_delay_secs: jobs must outlive a client-less minute
+TURN_STATUS_POLL_SECS = 15  # recover a missing turn/completed notification from the server's history
 OUR_ID = re.compile(r"^x[0-9a-f]{12}$")  # contracts.new_id; a terminal's own messages carry a UUID
 
 # codexErrorInfo -> class (docs/probes/codex.md section 8; only modelNotFound was seen live)
@@ -41,6 +44,12 @@ _BILLING = {"usageLimitExceeded", "sessionBudgetExceeded", "unauthorized"}
 _TRANSIENT = {"rateLimitExceeded", "serverOverloaded", "internalServerError", "flexUnavailable",
               "policyCapacityUnavailable", "httpConnectionFailed", "responseStreamConnectionFailed",
               "responseStreamDisconnected", "responseTooManyFailedAttempts", "sandboxError"}
+
+
+def codex_env(overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Launch Codex with direct connections, even when Orch was started from a proxied shell."""
+    env = {**os.environ, **(overrides or {})}
+    return {key: value for key, value in env.items() if not key.lower().endswith("_proxy")}
 
 
 class _RpcError(Exception):
@@ -155,15 +164,6 @@ class _WS:
 # ------------------------------------------------------------------------------------------------ small helpers
 
 
-def _lstart(pid: int) -> str:
-    """The process start time as `ps` prints it ("" if unknown): pid + start time identify a process."""
-    try:
-        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                              timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
 def _epoch(lstart: str, default: float) -> float:
     try:
         return time.mktime(time.strptime(lstart, "%a %b %d %H:%M:%S %Y"))
@@ -210,6 +210,7 @@ class _Turn:
     def __init__(self, turn_id: str):
         self.id = turn_id
         self.emitted = False  # TurnStarted reported
+        self.has_input = False
         self.lead: List[str] = []  # our messages that began it
         self.cmds: Dict[str, Tuple[str, str]] = {}  # running commands: item id -> (command, process id)
         self.final = ""
@@ -248,6 +249,7 @@ class CodexAdapter(BaseAdapter):
         self._exit_reported = False
         self._detached = False
         self._n = 0
+        self._last_turn_poll = self.clock.now()
 
     # ------------------------------------------------------------------------------------------ opening
 
@@ -267,10 +269,14 @@ class CodexAdapter(BaseAdapter):
         pid, ws = self._join_old()
         if ws is None:
             pid, ws = self._spawn(spec)
+            open_uid = f"start:{pid}"
+        else:
+            # Each attachment to a reused server must deliver its own session-change event.
+            open_uid = f"attach:{uuid.uuid4().hex}"
         self._ws = ws
         try:
             self._handshake()
-            self._open_thread(session)
+            self._open_thread(session, open_uid)
         except Exception:
             self._ws = None
             ws.close()
@@ -287,12 +293,13 @@ class CodexAdapter(BaseAdapter):
         self._closed.clear()
         self._jobs.clear()
         self._asked = self._exit_reported = self._detached = False
+        self._last_turn_poll = self.clock.now()
 
     def _pid_file(self) -> str:
         return os.path.join(self._dir, "pid")
 
     def _proc_started(self, pid: int) -> float:
-        return _epoch(_lstart(pid), self.clock.now())
+        return _epoch(running_process_start(pid), self.clock.now())
 
     def _join_old(self) -> Tuple[int, Optional[_WS]]:
         """A server an earlier start left (Orch died before saving its ProcRef): join it, or end it if it does not answer."""
@@ -325,7 +332,7 @@ class CodexAdapter(BaseAdapter):
             pass
         log = open(os.path.join(self._dir, "server.log"), "ab")
         try:
-            self._popen = subprocess.Popen(cmd, cwd=spec.cwd or None, env={**os.environ, **spec.choice.env},
+            self._popen = subprocess.Popen(cmd, cwd=spec.cwd or None, env=codex_env(spec.choice.env),
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         except FileNotFoundError as e:
             if spec.cwd and e.filename == spec.cwd:
@@ -337,7 +344,7 @@ class CodexAdapter(BaseAdapter):
             log.close()
         pid = self._popen.pid
         with open(self._pid_file(), "w") as f:
-            json.dump({"pid": pid, "started": _lstart(pid), "socket": self._sock_path}, f)
+            json.dump({"pid": pid, "started": running_process_start(pid), "socket": self._sock_path}, f)
         end = time.monotonic() + 20
         while True:
             try:
@@ -381,28 +388,27 @@ class CodexAdapter(BaseAdapter):
             p["developerInstructions"] = spec.system_prompt
         return p
 
-    def _open_thread(self, session: Optional[SessionRef]) -> None:
-        pid_uid = f"start:{self._popen.pid if self._popen else 0}"
+    def _open_thread(self, session: Optional[SessionRef], open_uid: str) -> None:
         if session is None:
             r = self._rpc("thread/start", self._thread_params())
             self.thread_id = r["thread"]["id"]
-            self._emit(SessionChanged, pid_uid, session_id=self.thread_id, change=SessionChange.NEW)
+            self._emit(SessionChanged, open_uid, session_id=self.thread_id, change=SessionChange.NEW)
         else:
             self.thread_id = session.session_id
             try:
                 r = self._resume(session.session_id)
             except _RpcError as e:
                 if re.search(r"no rollout|invalid session|not found", e.text, re.I):
-                    self._emit(SessionChanged, pid_uid, session_id=session.session_id, change=SessionChange.LOST,
+                    self._emit(SessionChanged, open_uid, session_id=session.session_id, change=SessionChange.LOST,
                                detail=e.text)
                     return
                 raise AdapterError(str(e), classify_error(e.text))
             got = r["thread"]["id"]
             if got != session.session_id:
                 self.thread_id = got
-                self._emit(SessionChanged, pid_uid, session_id=got, change=SessionChange.DIFFERENT)
+                self._emit(SessionChanged, open_uid, session_id=got, change=SessionChange.DIFFERENT)
             else:
-                self._emit(SessionChanged, pid_uid, session_id=got, change=SessionChange.RESUMED)
+                self._emit(SessionChanged, open_uid, session_id=got, change=SessionChange.RESUMED)
             self.cursor = self._tail()
             self._report_model(r)
             self._catch_up()
@@ -424,7 +430,7 @@ class CodexAdapter(BaseAdapter):
             self._emit(ModelReported, f"model:{r['model']}:{r.get('reasoningEffort', '')}:{self._stamp()}",
                        model=str(r["model"]))
 
-    def reconnect(self, proc: ProcRef) -> bool:
+    def reconnect(self, proc: ProcRef, *, replay_boundary: bool = False) -> bool:
         self._reset()
         self._dir = os.path.dirname(proc.endpoint)
         self.agent = os.path.basename(self._dir)  # run_dir/cli/<agent>/s.sock: a new adapter knows no spec
@@ -433,23 +439,58 @@ class CodexAdapter(BaseAdapter):
         if not self._alive(proc.pid, "", proc.started):
             return False
         try:
-            self._connect_resume()
+            self._connect_resume(replay_boundary=replay_boundary)
         except (OSError, EOFError, _RpcError, AdapterError):
             return False
         return True
 
-    def _connect_resume(self) -> None:
+    def check_session(self, first_message: str, target: Choice) -> Tuple[str, str, bool]:
+        """Read the loaded thread and look for a reply to the switch's own confirmation message."""
+        try:
+            thread = self._rpc("thread/read", {"threadId": self.thread_id, "includeTurns": False}, timeout=3)["thread"]
+            if (thread.get("id") != self.thread_id or not thread.get("model")
+                    or (thread.get("status") or {}).get("type") == "notLoaded"
+                    or not same_model(target, thread["model"])
+                    or target.effort and thread.get("reasoningEffort") != target.effort):
+                return "", "", False
+            answered = False
+            if first_message:
+                recent = self._rpc("thread/turns/list", {"threadId": self.thread_id, "itemsView": "full",
+                                                        "sortDirection": "desc", "limit": 10}, timeout=3)
+                for index, turn in enumerate(recent.get("data") or []):
+                    items = turn.get("items") or []
+                    after = next((i + 1 for i, item in enumerate(items) if item.get("type") == "userMessage"
+                                  and item.get("clientId") == first_message), None)
+                    if after is None:
+                        continue
+                    status = turn.get("status")
+                    answered = status == "completed" or status == "inProgress" and any(
+                        item.get("type") == "commandExecution" or item.get("type") == "agentMessage" and item.get("text")
+                        for item in items[after:])
+                    if index == 0 and status in ("completed", "failed", "interrupted") and turn["id"] not in self._closed:
+                        self._replaying = True
+                        try:
+                            self._feed(turn)
+                        finally:
+                            self._replaying = False
+                    break
+            return self.thread_id, thread["model"], answered
+        except (AdapterError, _RpcError, KeyError, OSError, EOFError):
+            return "", "", False
+
+    def _connect_resume(self, *, replay_boundary: bool = False) -> None:
         """A fresh connection: initialize, thread/resume (events reach only a connection that did), read what was missed."""
         self._ws = _WS(self._sock_path)
         try:
             self._handshake()
-            r = self._resume(self.thread_id)
+            # Reattach without changing the thread selection. New turns use the recovered spec.
+            r = self._rpc("thread/resume", {"threadId": self.thread_id})
         except Exception:
             self._ws.close()
             self._ws = None
             raise
         self._report_model(r)
-        self._catch_up()
+        self._catch_up(replay_boundary=replay_boundary)
 
     # --------------------------------------------------------------------------------------------- the process
 
@@ -465,11 +506,12 @@ class CodexAdapter(BaseAdapter):
             return False
         except PermissionError:
             return False  # a process of another user is not ours
+        stamp = running_process_start(pid)
+        if not stamp:
+            return False
         if isinstance(started, str) and started:
-            return _lstart(pid) == started
-        if epoch:
-            return abs(self._proc_started(pid) - epoch) < 2.5
-        return True
+            return stamp == started
+        return not epoch or abs(_epoch(stamp, 0.0) - epoch) < 2.5
 
     def _kill(self, pid: int) -> None:
         for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
@@ -487,6 +529,10 @@ class CodexAdapter(BaseAdapter):
                     return
                 time.sleep(0.05)
 
+    @property
+    def exited(self) -> bool:
+        return self._exit_reported
+
     def _check_proc(self) -> None:
         if self._exit_reported or self.proc is None or self._detached:
             return
@@ -498,11 +544,11 @@ class CodexAdapter(BaseAdapter):
         if open_turn:
             self._emit(TurnEnded, f"turn:{t.id}:end", status=TurnStatus.STOPPED if self._asked else TurnStatus.ERROR,
                        error=None if self._asked else ErrorClass.TRANSIENT, detail="" if self._asked else
-                       "codex app-server exited", session_id=self.thread_id)
+                       "codex app-server exited", session_id=self.thread_id, meta={"cli_exit": True})
             self._t = None
         code = self._popen.returncode if self._popen is not None else None
         self._emit(ProcessExited, f"exit:{self.proc.pid}", exit_code=code, asked=self._asked,
-                   reported=open_turn and not self._asked,
+                   reported=open_turn and not self._asked, interrupted_turn=open_turn and not self._asked,
                    detail="" if self._asked else "codex app-server exited")
         if self._ws:
             self._ws.close()
@@ -590,6 +636,7 @@ class CodexAdapter(BaseAdapter):
         if self._detached:
             return iter(())
         self._pump()
+        self._poll_turn_completion()
         self._check_proc()
         out, self._out = self._out, []
         return iter(out)
@@ -603,6 +650,7 @@ class CodexAdapter(BaseAdapter):
 
     def _begin(self, turn_id: str) -> _Turn:
         self._t = _Turn(turn_id)
+        self._last_turn_poll = self.clock.now()
         self._closed.discard(turn_id)
         return self._t
 
@@ -616,16 +664,20 @@ class CodexAdapter(BaseAdapter):
         if p.get("threadId") not in (None, self.thread_id):
             return
         if method == "turn/started":
-            self._begin(p["turn"]["id"])
+            tid = p["turn"]["id"]
+            if tid not in self._closed:
+                self._begin(tid)
         elif method in ("item/started", "item/completed"):
             self._item(p, method.endswith("completed"))
         elif method == "item/agentMessage/delta":
             t = self._turn_of(p)
             if t is not None:
                 self._started(t)
-                self._emit(Text, "t" + self._stamp(), text=str(p.get("delta", "")))
+                self._emit(Text, "t" + self._stamp(), text=str(p.get("delta", "")), block_id=str(p.get("itemId") or ""))
         elif method == "turn/completed":
-            self._turn_end(p["turn"])
+            turn = p["turn"]
+            if turn["id"] not in self._closed:
+                self._turn_end(turn)
         elif method == "error":
             err = p.get("error") or {}
             if p.get("willRetry"):
@@ -663,9 +715,12 @@ class CodexAdapter(BaseAdapter):
         if t is None:
             return
         if typ == "contextCompaction":
-            t.compact = True
+            # A regular turn can compact its context and then continue the same work.
+            t.compact = not (t.has_input or t.emitted)
             return
         if typ == "userMessage":
+            t.has_input = True
+            t.compact = False
             if iid in t.seen:
                 return
             t.seen.add(iid)
@@ -693,7 +748,7 @@ class CodexAdapter(BaseAdapter):
             if item.get("phase") == "final_answer":
                 t.final = text
             if self._replaying and text:
-                self._emit(Text, f"am:{iid}", text=text)
+                self._emit(Text, f"am:{iid}", text=text, block_id=iid)
 
     def _running_ids(self) -> Set[str]:
         try:
@@ -706,8 +761,8 @@ class CodexAdapter(BaseAdapter):
         t = self._t if self._t is not None and self._t.id == turn["id"] else self._begin(turn["id"])
         status = turn.get("status")
         if t.compact:
-            if status == "completed":
-                self._emit(SessionChanged, f"compact:{t.id}", session_id=self.thread_id, change=SessionChange.COMPACTED)
+            change = SessionChange.COMPACTED if status == "completed" else SessionChange.COMPACT_FAILED
+            self._emit(SessionChanged, f"compact:{t.id}", session_id=self.thread_id, change=change)
             self._finish(t)
             return
         self._started(t)
@@ -750,7 +805,7 @@ class CodexAdapter(BaseAdapter):
                 return f"{t['id']}/"
         return ""
 
-    def _turns_after(self, turn_id: str) -> List[Dict[str, Any]]:
+    def _turns_after(self, turn_id: str, *, include_boundary: bool = False) -> List[Dict[str, Any]]:
         found: List[Dict[str, Any]] = []
         cursor: Any = None
         for _ in range(100):
@@ -758,6 +813,8 @@ class CodexAdapter(BaseAdapter):
                                                 "sortDirection": "desc", "limit": 20, "cursor": cursor})
             for t in r.get("data") or []:
                 if turn_id and t["id"] == turn_id:
+                    if include_boundary:
+                        found.append(t)
                     return found[::-1]
                 found.append(t)
             cursor = r.get("nextCursor")
@@ -773,15 +830,34 @@ class CodexAdapter(BaseAdapter):
         return {str(e["item"]["id"]): _ms(e.get("completedAtMs")) for e in r.get("data") or []
                 if isinstance(e.get("item"), dict)}
 
-    def _catch_up(self) -> None:
+    def _catch_up(self, *, replay_boundary: bool = False) -> None:
         turn_id = self.cursor.split("/")[0]
         self._replaying = True
         try:
-            for turn in self._turns_after(turn_id):
+            for turn in self._turns_after(turn_id, include_boundary=replay_boundary):
                 self._feed(turn)
         finally:
             self._replaying = False
         self._scan_jobs(turn_id)
+
+    def _poll_turn_completion(self) -> None:
+        if self._t is None or self._ws is None or self.clock.now() - self._last_turn_poll < TURN_STATUS_POLL_SECS:
+            return
+        self._last_turn_poll = self.clock.now()
+        try:
+            result = self._rpc("thread/turns/list", {"threadId": self.thread_id, "itemsView": "full",
+                                                    "sortDirection": "desc", "limit": 1}, timeout=2)
+        except (AdapterError, _RpcError):
+            return
+        turns = result.get("data") or []
+        if not turns or turns[0]["id"] != self._t.id or turns[0].get("status") not in (
+                "completed", "interrupted", "failed"):
+            return
+        self._replaying = True
+        try:
+            self._feed(turns[0])
+        finally:
+            self._replaying = False
 
     def _feed(self, turn: Dict[str, Any]) -> None:
         """Replay one turn as the notifications it was made of. A command that outlived its turn (still running, or ended
@@ -966,8 +1042,8 @@ class CodexAdapter(BaseAdapter):
         o, c = spec.choice.options, spec.choice
         sock = os.path.join(spec.run_dir or ".", "cli", spec.agent, "s.sock")
         cmd = [str(o.get("executable", "codex")), "resume", "--remote", "unix://" + sock]
-        conf = {"sandbox_mode": str(o.get("sandbox", "workspace-write")),
-                "approval_policy": str(o.get("approval_policy", "never"))}
+        # Remote resume inherits permissions from the server and rejects client overrides.
+        conf = {}
         if c.model:
             conf["model"] = c.model
         if c.effort:
@@ -978,19 +1054,26 @@ class CodexAdapter(BaseAdapter):
             cmd += ["-c", f"{k}={json.dumps(v)}"]
         return cmd + [session.session_id]
 
-    def transcript(self, session: SessionRef, since: float) -> List[Said]:
+    def transcript(self, session: SessionRef, since: float) -> Optional[List[Said]]:
         """The user's own lines (a terminal's messages carry a UUID, not one of our ids) after `since`: Orch's replies
         were ordinary turns already."""
-        if self._ws is None:
-            return []
+        if self._ws is None or self.thread_id != session.session_id:
+            return None
         said: List[Said] = []
         for turn in self._turns_after(""):
-            at = _ms(turn.get("startedAt")) / 1000
-            if at <= since:
+            started = _ms(turn.get("startedAt")) / 1000
+            ended = _ms(turn.get("completedAt")) / 1000
+            if ended and ended + 1 <= since:  # turn timestamps can be rounded down to seconds
                 continue
-            for it in turn.get("items") or []:
-                if it.get("type") == "userMessage" and not OUR_ID.match(it.get("clientId") or ""):
-                    said.append(Said(USER, _user_text(it), at))
+            inputs = [it for it in turn.get("items") or []
+                      if it.get("type") == "userMessage" and not OUR_ID.match(it.get("clientId") or "")]
+            # A terminal can also steer a turn that started before it opened.
+            times = self._item_times(turn["id"]) if inputs and started <= since else {}
+            for it in inputs:
+                at = times.get(it.get("id"), 0) / 1000
+                if at and at < since:
+                    continue
+                said.append(Said(USER, _user_text(it), at or started))
         return said
 
     def catalog(self) -> List[ModelInfo]:
@@ -1022,7 +1105,7 @@ class CodexAdapter(BaseAdapter):
     def _catalog_stdio(self) -> List[Dict[str, Any]]:
         """model/list from a short-lived server on stdin and stdout (JSON lines), when no agent is open."""
         proc = subprocess.Popen([self._exe(), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+                                stderr=subprocess.DEVNULL, env=codex_env(), text=True, start_new_session=True)
         try:
             def ask(ident: int, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
                 assert proc.stdin and proc.stdout

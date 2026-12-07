@@ -328,7 +328,7 @@ def _run_new_runtime(a: argparse.Namespace, cfg: Config, selected: List[Any]) ->
             eng = engine_cls(run_dir, clock, adapters,
                              dict(settings, audit_every=getattr(ctrl, "audit_every", 10),
                                   audit_points=getattr(ctrl, "audit_points", 5)))
-            eng.start(snap)  # None: load the saved run
+            eng.start(snap, goal=m.goal)  # None: load the saved run; a saved run with no goal takes the config's
             engines.append(eng)
             if getattr(a, "serve", False):
                 from .runtime import board as rt_board
@@ -683,7 +683,11 @@ def _terminal_new_run(a: argparse.Namespace, run: Path) -> int:
             or subprocess.run is not _REAL_SUBPROCESS_RUN
             or "unittest" not in sys.modules
         ):
-            env = {**os.environ, **(resolved_choice.env or {})}
+            if resolved_choice.backend == "codex":
+                from .runtime.adapters.codex import codex_env
+                env = codex_env(resolved_choice.env)
+            else:
+                env = {**os.environ, **(resolved_choice.env or {})}
             (runner or subprocess.run)(cmd, cwd=cwd, env=env)
     finally:
         close_cmd = TerminalClose(agent=ag.id, at=time.time(), id=_new_command_id())

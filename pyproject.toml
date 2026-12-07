@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "General-purpose orchestrator for teams of CLI coding agents"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["pyyaml>=5.4"]
+dependencies = ["pyyaml>=5.4", "tomli>=1; python_version < '3.11'"]
 
 [project.scripts]
 orch = "orch.cli:main"

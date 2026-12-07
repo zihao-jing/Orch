@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rt_helpers import *  # noqa: F401,F403
 from orch.runtime.adapters import make
@@ -187,6 +188,7 @@ class TestClaudeStream(Feed):
         """Sample 8b: an API error is `success` with is_error; classes from the structured fields."""
         cases = [("rate_limit", 429, ErrorClass.TRANSIENT, "API Error: Request rejected (429)"),
                  ("billing_error", 400, ErrorClass.BILLING, "Credit balance is too low"),
+                 ("server_error", 402, ErrorClass.BILLING, "API Error: 402 Access denied"),
                  ("server_error", 529, ErrorClass.TRANSIENT, "API Error: 529 Overloaded"),
                  ("authentication_failed", 401, ErrorClass.OTHER, "Invalid API key"),
                  ("model_not_found", 404, ErrorClass.OTHER, "There's an issue with the selected model")]
@@ -484,6 +486,35 @@ for line in sys.stdin:
     if sc.get("die_after_message"):
         sys.exit(3)
 '''
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/self/stat").exists(), "requires Linux procfs")
+class TestProcessLiveness(unittest.TestCase):
+    def test_fork_pressure_does_not_hide_a_live_pid_or_a_zombie(self):
+        with subprocess.Popen(["true"]) as child:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            with patch.object(subprocess, "run", side_effect=BlockingIOError("cannot fork")):
+                self.assertTrue(X._running(os.getpid(), 0))
+                self.assertFalse(X._running(child.pid, 0))
+
+
+@unittest.skipUnless(Path("/proc/self/fd").is_dir(), "requires procfs")
+class TestSurvivingJob(unittest.TestCase):
+    def test_only_live_output_in_the_saved_session_recovers_a_lost_job(self):
+        job = Job("worker-1/b123", "worker-1", state=JobState.LOST)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, SID, "tasks", "b123.output")
+            path.parent.mkdir(parents=True)
+            with path.open("w") as out:
+                proc = subprocess.Popen(["sleep", "30"], stdout=out)
+            try:
+                self.assertEqual(X.surviving_shell_jobs(["other"], [job]), [])
+                recovered, = X.surviving_shell_jobs([SID], [job])
+                self.assertEqual((recovered.id, recovered.state), (job.id, JobState.RUNNING))
+            finally:
+                proc.terminate()
+                proc.wait()
+            self.assertEqual(X.surviving_shell_jobs([SID], [job]), [])
 
 
 class TestProcess(unittest.TestCase):

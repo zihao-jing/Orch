@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock, patch
 from urllib.parse import urlparse
 
 from orch.runtime.adapters import make
@@ -224,6 +225,12 @@ class TestStart(Base):
         ev = self.of(self.drain(a), SessionChanged)[0]
         self.assertEqual((ev.change, ev.session_id, ev.uid), (SessionChange.NEW, "ses_1", f"start:{proc.pid}"))
 
+    def test_reopened_session_reports_its_selected_route(self):
+        a, _ = self.started()
+        self.assertEqual(a.session_model(self.spec.choice), "p/m1")
+        self.assertEqual(a.session_model(Choice(effort="high")), "")
+        self.assertEqual(self.fake.calls[-1][:2], ("GET", "/api/session/ses_1"))
+
     def test_make_finds_the_adapter_and_caps(self):
         a = make("opencode", self.clock)
         c = a.caps
@@ -276,6 +283,31 @@ class TestStart(Base):
 
 
 class TestMessages(Base):
+    def test_release_session_api_sends_and_reads_a_completed_turn(self):
+        a = self.adapter()
+        a.legacy = True
+        a.sid = "ses_1"
+        a._read_info = Mock(return_value={"model": {"id": "m1", "providerID": "p"}})
+        message_id = "x0123456789ab"
+        a._call = Mock(return_value=(204, None))
+        a.send(message_id, "Reply OK.")
+        a._call.assert_called_once_with("POST", "/session/ses_1/prompt_async", {
+            "messageID": "msg_" + message_id, "model": {"providerID": "p", "modelID": "m1"},
+            "parts": [{"type": "text", "text": "Reply OK."}],
+        })
+        a._call.return_value = (200, [
+            {"info": {"id": "msg_" + message_id, "role": "user", "time": {"created": 1000}}, "parts": []},
+            {"info": {"id": "msg_assistant", "role": "assistant", "time": {"created": 1010, "completed": 1020},
+                      "modelID": "m1", "providerID": "p", "finish": "stop"},
+             "parts": [{"type": "text", "text": "OK"}]},
+        ])
+        events = a._process(a._records(0))
+        self.assertEqual([e.message_ids for e in self.of(events, TurnStarted)], [(message_id,)])
+        self.assertEqual([e.model for e in self.of(events, ModelReported)], ["p/m1"])
+        self.assertEqual([e.text for e in self.of(events, TurnEnded)], ["OK"])
+        a._reset_reading(self.of(events, TurnEnded)[0].pos)
+        self.assertEqual(a._process(a._records(a._since())), [])
+
     def test_MSG_6_receipt_at_post_and_client_chosen_id_with_system_prompt_once(self):
         a, _ = self.started()
         self.drain(a)
@@ -378,6 +410,33 @@ class TestTurns(Base):
         self.idle(outcome="interrupted")
         end = self.of(self.drain(a), TurnEnded)[0]
         self.assertEqual((end.status, end.error), (TurnStatus.ERROR, ErrorClass.TRANSIENT))
+
+    def test_legacy_summarize_stays_in_session_and_replays_without_a_worker_turn(self):
+        a, _ = self.started()
+        self.drain(a)
+        a.legacy = True
+        received = threading.Event()
+        def request(port, password, cwd, method, path, body, timeout):
+            captured.append((method, path, body))
+            received.set()
+            return 200, True
+        captured = []
+        with patch("orch.runtime.adapters.opencode._request", side_effect=request):
+            self.assertTrue(a.compact())
+            self.assertTrue(received.wait(2))
+        self.assertEqual(captured, [("POST", "/session/ses_1/summarize",
+                                     {"modelID": "m1", "providerID": "p", "auto": False})])
+        rows = [
+            {"info": {"id": "msg_request", "role": "user", "time": {"created": 1000}},
+             "parts": [{"type": "compaction"}]},
+            {"info": {"id": "msg_summary", "role": "assistant", "summary": True,
+                      "time": {"created": 1010, "completed": 1020}}, "parts": [{"type": "text", "text": "Summary"}]},
+        ]
+        a._call = Mock(return_value=(200, rows))
+        events = a._process(a._legacy_records(0))
+        self.assertEqual([(type(e), e.change) for e in events], [(SessionChanged, SessionChange.COMPACTED)])
+        a._reset_reading(events[0].pos)
+        self.assertEqual(a._process(a._legacy_records(a._since())), [])
 
     def test_compaction_is_session_changed_and_no_turn(self):
         a, _ = self.started()

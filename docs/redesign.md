@@ -254,6 +254,8 @@ Nothing here is implemented yet.
 - **MOD-5** Show the model the CLI reports, not only the chosen one.
 - **MOD-6 When.** Switch when the agent is idle with no job; show "switch pending" until then. A forced switch warns that
   current work and jobs stop, then sends the unfinished message again to the new model (except SES-6).
+  Once a new session is opening or confirming, the user can queue, replace, or cancel the next choice.
+  The queue survives a controller restart and waits for the current turn and jobs to finish.
 - **MOD-7 Smoke test.** Every switch first sends a tiny request with the new choice in a temporary session. If it fails,
   do not switch and show why.
 
@@ -276,6 +278,12 @@ Nothing here is implemented yet.
 ## 2.11 Recovery and restart (REC)
 
 - **REC-1 Retry.** API errors: up to 5 tries with the existing waits, then backups in order, then the agent has failed.
+  A change in the primary connection settings during retries, or an explicit repaired-connection request, probes
+  the primary in a temporary session. A successful probe allows one continuation in the saved session.
+  Restarting the controller preserves the retry state.
+  On an unexpected exit of a persistent CLI, first reopen its saved session on the same model.
+  Keep outstanding input and surviving jobs. Repeated failed resumes use the configured retry waits
+  and backup policy. An intentional stop leaves the CLI stopped.
 - **REC-2** Billing and missing CLI: no retry on the same choice; straight to a backup that avoids it. With none, only
   that agent stops and a gate opens. Other agents keep running.
 - **REC-3** A worker that failed after retries and switch: the critic is told (not as work to review) and the others go
@@ -318,10 +326,10 @@ Nothing here is implemented yet.
 
 | Reminder | To | When |
 |---|---|---|
-| Worker lines (status, assignment, unanswered report, idle since) and label examples with the ids and `<silent/>` | critic | every turn |
+| Team status | manager | Link the run’s `status.md` once on discussion entry. Discussion follow-ups carry no reminder block, even when status changes. Outside discussion, link on status change. Show all pairs on Apply and the reporting pair on a worker or critic handoff. |
 | Use the golden board's related rules | critic, manager | random, every few turns; and when the board changed |
 | How to message the critic; open gates if any | manager | random, about every one or two turns; not in a discussion |
-| Keep the golden board: add new lasting preferences and decisions, merge, remove | manager | random; also in a discussion |
+| Keep the golden board: add new lasting preferences and decisions, merge, remove | manager | random outside discussion |
 | Ask in plain text and end the turn | worker | random, low |
 | Writing rules (one brevity line; the rest sampled) | all | random |
 
