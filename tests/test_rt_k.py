@@ -942,6 +942,8 @@ global.SC = {
     state.turns.manager = {id: turn, status: 'running', started: state.now - 2};
     const event = (n, k, s, extra) => ({agent: 'manager', turn, n, at: state.now - 1, k, s, ...extra});
     state.agents.manager.last_output = state.turns.manager.started;
+    state.messages.middle = {id: 'middle', seq: 9000, sender: 'user', recipient: 'worker-1',
+      status: 'delivered', body: 'Newer than turn start', created: state.now + 5};
     setLiveReply(() => ({items: [], more: false}));
     await refresh();
     const row = kind => $('messages').children.find(el => el.dataset.message === kind + ':' + turn);
@@ -951,8 +953,10 @@ global.SC = {
     assert.ok(input.open);
     assert.strictEqual(input.querySelector('pre').textContent, 'TURN INPUT\nSecond paragraph');
     assert.ok(row('writing').children[1].textContent.includes('Waiting for text'));
-    sources[0].l.live({data: JSON.stringify(event(1, 'tool', 'Recorded read label'))});
+    assert.strictEqual($('messages').children[0].dataset.message, 'middle');
+    sources[0].l.live({data: JSON.stringify(event(1, 'tool', 'Recorded read label', {at: state.now + 60}))});
     await settle();
+    assert.strictEqual($('messages').children[0], row('writing'));
     assert.ok(!input.open, 'first tool folds the input');
     assert.deepStrictEqual(tools().map(e => e.attrs.title), ['Recorded read label']);
     input.open = true;

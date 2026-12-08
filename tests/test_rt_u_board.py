@@ -49,6 +49,19 @@ class DashboardDataTest(unittest.TestCase):
         off = board.messages({"timeline": ["1"], "limit": ["500"], "off": ["lead,lookout"]})
         self.assertEqual({m["id"] for m in off["messages"]}, {"worker"})
 
+    def test_completed_monitor_check_shows_its_reply_with_notes_hidden(self):
+        tid = "r001-t01-lookout"
+        folder = self.path / "rounds/r001"
+        folder.mkdir(parents=True)
+        output = "quiet\nNo files copied since the last check."
+        (folder / "t01-lookout.json").write_text(json.dumps({
+            "turn_id": tid, "role": "monitor", "ended_at": 30, "output": output}))
+        check = C.Message("check", "orch", "lookout", seq=1, reply_turn=tid,
+                          text=C.TextRef(C.TextKey.MONITOR_CHECK))
+        board = Board(TimelineRuntime([check]), self.path)
+        page = board.messages({"timeline": ["1"], "notes": ["0"]})
+        self.assertEqual([row["monitor_reply"] for row in page["messages"]], [output])
+
     def test_hiding_discussions_filters_both_sides_before_paging_but_keeps_applied_work(self):
         turn = "r001-t01-lead"
         folder = self.path / "rounds/r001"
@@ -80,6 +93,22 @@ class DashboardDataTest(unittest.TestCase):
         self.assertEqual((top["id"], top["ended"]), ("slow", 300))
         older, = board.messages({**args, "before": [str(top["seq"])]})["messages"]
         self.assertEqual(older["id"], "sent")
+
+    def test_recent_reply_and_delivery_raise_older_requests_above_newer_messages(self):
+        folder = self.path / "rounds/r001"
+        folder.mkdir(parents=True)
+        tid = "r001-t01-builder"
+        (folder / "t01-builder.json").write_text(json.dumps({"turn_id": tid, "ended_at": 90}))
+        board = Board(TimelineRuntime([
+            C.Message("request", "lead", "builder", created=10, seq=1, reply_turn=tid),
+            C.Message("late-delivery", "lead", "reviewer", created=20, delivered_at=80, seq=2),
+            C.Message("new", "user", "lead", created=70, seq=3),
+        ]), self.path)
+        query = {"timeline": ["1"], "limit": ["2"]}
+        page = board.messages(query)
+        self.assertEqual([(m["id"], m["activity_at"]) for m in page["messages"]],
+                         [("late-delivery", 80), ("request", 90)])
+        self.assertEqual([m["id"] for m in board.messages({**query, "before": ["2"]})["messages"]], ["new"])
 
     def test_UI_2_summary_has_model_and_character_counts_without_full_text(self):
         turn = "r001-t01-lead"

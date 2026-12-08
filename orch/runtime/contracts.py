@@ -386,6 +386,7 @@ class TextKey(_Str):
     REM_DISCUSSION = "rem_discussion"
     REM_NIGHT = "rem_night"
     REM_ASK_AND_END = "rem_ask_and_end"
+    REM_SEARCH_LIMIT = "rem_search_limit"
     REM_CRITIC_BOUNDARY = "rem_critic_boundary"
     REM_DEPENDENT_WORK = "rem_dependent_work"
     REM_CRITIC_SILENT = "rem_critic_silent"
@@ -486,6 +487,7 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     TextKey.REM_DISCUSSION: (),
     TextKey.REM_NIGHT: (),
     TextKey.REM_ASK_AND_END: (),
+    TextKey.REM_SEARCH_LIMIT: (),
     TextKey.REM_CRITIC_BOUNDARY: (),
     TextKey.REM_DEPENDENT_WORK: (),
     TextKey.REM_CRITIC_SILENT: (),

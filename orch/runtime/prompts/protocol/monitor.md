@@ -1,6 +1,6 @@
 Reply in at most 3 lines. The first line is one word:
 - healthy: the work is moving
-- quiet: no sign of activity since the last check
+- quiet: no verifiable task progress since the last check, including a running tool with unchanged results
 - off-track: it is doing something other than its task
 - stopped: a job or process it relies on has died
 

@@ -334,6 +334,8 @@ def _monitor_check(t: _Text) -> str:
         out.append(t.fill("Its task: {assignment}"))
     if t.get("live_file"):
         out.append(t.fill("Its program's output so far, as it is written: `{live_file}` (JSON lines, newest last)."))
+    out.append("Compare task progress with the previous check. If the only evidence is a live process, CPU time "
+               "or repeated tool heartbeats, report quiet and identify the last completed step.")
     return "\n\n".join(out)
 
 
@@ -486,8 +488,10 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.MONITOR_CHECK: _monitor_check,
     K.DISCUSSION_APPLY: _discussion_apply,
     # reminder lines
-    K.REM_REVIEW_NEXT: "Record the verified items or send the worker the specific checks that still fail.",
-    K.REM_TEAM_STATUS: "Team status: `{path}`.",
+    K.REM_REVIEW_NEXT: "Record verified items. For fixes, send only the failing checks and file locations.",
+    K.REM_TEAM_STATUS: lambda t: t.fill("Team status: `{path}`.") + (
+        f" {t.get('brevity')} Keep each <message> to a worker or critic short: give the next action and cite the relevant rubric or file."
+        if t.get("brevity") else ""),
     K.REM_WORKER_LINE: _worker_line,
     K.REM_WORKERS: _workers,
     K.REM_JOB_UPDATE: "Reply to {worker} only if it needs an answer or a change of direction.",
@@ -516,10 +520,12 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.REM_NIGHT_OVER: "Night mode is over; questions wait for me again.",
     K.REM_CHECKLIST: "Your task board, with each task's rubric, is `{path}`.",
     K.REM_ASK_AND_END: "If you need an answer to go on, ask me concisely in plain text and end your turn.",
+    K.REM_SEARCH_LIMIT: "Scope exploratory source searches to likely paths and file types. Limit each recursive search "
+                        "to 30 seconds (on Linux, `timeout -k 5s 30s rg ...`). If it times out, narrow the path "
+                        "or follow an import before retrying.",
     K.REM_DEPENDENT_WORK: "Assign dependent work only when its inputs are ready.",
     K.REM_CRITIC_SILENT: "Use <silent/> while this round’s work is unfinished unless you need me to make a decision or change an instruction. Place it outside worker messages: </message> <silent/>.",
-    K.REM_CRITIC_BOUNDARY: "Never pass a worker's report to a critic: name the rubric and the files to check. Give "
-                           "decisions as your own, without mentioning me, our conversation or the other agents.",
+    K.REM_CRITIC_BOUNDARY: "Ask the paired critic to check the named rubric section and files. Leave out the worker's report.",
     K.REM_WRITING: lambda t: "\n".join(t.fill(str(x)) for x in t.get("rules") or []),
     # gates Orch opens, for the user
     K.GATE_PLAN: lambda t: "The plan is ready for your approval.\n\n" + _bullets(t.get("milestones")),

@@ -305,7 +305,10 @@ class Board:
         while levels:
             batch, more = self.runtime.messages(before=cursor, limit=500, q=search, agent=agent)
             for m in batch:
-                if _message_level(m, roles) not in levels or (not notes and _orch_note(m)) or _owner(m) in hidden:
+                if _message_level(m, roles) not in levels or _owner(m) in hidden:
+                    continue
+                if not notes and _orch_note(m) and not (m.key == "monitor_check" and m.reply_turn
+                        and self._turn_summary(m.reply_turn).get("monitor_output")):
                     continue
                 summary = self._turn_summary(m.turn) if m.turn else {}
                 if not discussions:
@@ -317,7 +320,8 @@ class Board:
                             in_discussion = self._turn_summary(m.reply_turn).get("draft")
                         if in_discussion:
                             continue
-                matches.append((summary.get("ended") or m.created, m.seq, m, summary))
+                activity = self._activity_time(m, summary, discussions)
+                matches.append((activity, m.seq, m, summary))
             if not batch or not more:
                 break
             next_cursor = min(m.seq for m in batch)
@@ -330,17 +334,22 @@ class Board:
             end = next((i for i, item in enumerate(matches) if item[1] == before), 0)
             matches = matches[:end]
         rows = []
-        for _, _, m, summary in matches[-limit:]:
+        for activity, _, m, summary in matches[-limit:]:
             row = self._message_row(m)
+            row["activity_at"] = activity
             if _orch_note(m):
                 row["orch_note"] = True
             if summary:
-                row["written_by"] = {k: v for k, v in summary.items() if k not in ("ended", "draft", "silent_only")}
+                row["written_by"] = {k: summary[k] for k in ("model", "input_chars", "output_chars")}
                 row["ended"] = summary.get("ended", 0)
             if m.reply_turn and roles.get(m.recipient) == "critic":
                 reply = self._turn_summary(m.reply_turn)
                 if reply.get("silent_only"):
                     row["silent_reply"] = reply
+            if m.key == "monitor_check" and m.reply_turn:
+                reply = self._turn_summary(m.reply_turn)
+                if reply.get("monitor_output"):
+                    row["monitor_reply"] = reply["monitor_output"]
             rows.append(row)
         return {"messages": rows, "more": len(matches) > limit, "remaining": len(matches) - len(rows)}
 
@@ -348,6 +357,12 @@ class Board:
         d = to_dict(m)
         d.pop("rendered", None)
         return self.shown(d)
+
+    def _activity_time(self, m: Message, summary: Dict[str, Any], discussions: bool = True) -> float:
+        reply = self._turn_summary(m.reply_turn) if m.reply_turn else {}
+        reply_end = reply.get("ended", 0) if discussions or not reply.get("draft") else 0
+        return max(m.created, m.sent_at, m.delivered_at, m.taken_at, m.answered_at,
+                   summary.get("ended", 0), reply_end)
 
     def _turn_summary(self, tid: str) -> Dict[str, Any]:
         if tid in self._finished_turns:
@@ -364,6 +379,8 @@ class Board:
                    "draft": bool(t.get("draft")),
                    "silent_only": bool(re.fullmatch(r"<silent\s*/>", (t.get("output") or "").strip()))}
         if summary["ended"]:
+            if t.get("role") == "monitor" and t.get("output"):
+                summary["monitor_output"] = t["output"]
             self._finished_turns[tid] = summary
         return summary
 
@@ -486,8 +503,8 @@ class Board:
             remaining = 0
             if limit:
                 def order(m):
-                    ended = archive._turn_summary(m.turn).get("ended") if m.turn else None
-                    return ended or m.created, m.seq
+                    summary = archive._turn_summary(m.turn) if m.turn else {}
+                    return archive._activity_time(m, summary), m.seq
                 items = sorted(snap.messages.values(), key=order)
                 if before:
                     end = next((i for i, m in enumerate(items) if m.seq == before), 0)
@@ -498,8 +515,11 @@ class Board:
             else:
                 d = public_state(snap)
             for m in d.get("messages", {}).values():
+                summary = {}
                 if m.get("turn"):
-                    m["ended"] = archive._turn_summary(m["turn"]).get("ended", 0)
+                    summary = archive._turn_summary(m["turn"])
+                    m["ended"] = summary.get("ended", 0)
+                m["activity_at"] = archive._activity_time(snap.messages[m["id"]], summary)
         except (ValueError, TypeError, KeyError, AttributeError):
             return {"error": "unreadable run"}
         return {**self.shown(d), "old": old, "rev": 0, "remaining": remaining}

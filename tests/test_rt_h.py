@@ -78,7 +78,7 @@ def give(snap, agent_id, **given):
 def seen_all(snap):
     pool = ",".join(w.id for w in snap.workers)
     give(snap, "critic", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
-    return give(snap, "manager", team_status=reminders.status_digest(snap), workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
+    return give(snap, "manager", workers=pool, golden=snap.golden.digest, checklist=snap.checklist.path)
 
 
 class TestTexts(unittest.TestCase):
@@ -136,7 +136,7 @@ class TestTexts(unittest.TestCase):
         out = texts.render(snapshot(), m).text
         self.assertTrue(out.startswith("Job still running: worker-1's job is still running (`train.py`), so this is not "
                                         "ready for review."), out)
-        self.assertEqual(out.count("Reply to worker-1 only if it needs an answer or a change of direction."), 1)
+        self.assertNotIn("rem_job_update", keys(snapshot(), m, on=True)[0])
 
     def test_pairs_a_cut_report_names_the_whole_reply(self):
         m = message("x1", "manager", "worker-1", "Start of it.", key=TextKey.WORKER_FINAL,
@@ -386,7 +386,7 @@ class TestReminders(unittest.TestCase):
         self.assertTrue({"rem_golden_path", "rem_golden_use"} <= set(got))
         give(snap, "manager", **given)
         self.assertFalse({"rem_golden_path", "rem_golden_use"} & set(keys(snap, message("x2", "manager"))[0]))
-        self.assertIn("rem_golden_use", keys(snap, message("x2", "manager"), True)[0])
+        self.assertEqual(keys(snap, message("x2", "manager"), True)[0], ["rem_team_status"])
         snap.golden = replace(snap.golden, digest="d2")
         self.assertIn("rem_golden_path", keys(snap, message("x3", "manager"))[0])
         snap.agents["manager"].session.given.clear()  # compacted
@@ -396,7 +396,7 @@ class TestReminders(unittest.TestCase):
         snap = snapshot(BOARD)
         self.assertEqual([k for k in keys(snap, message("x1", "worker-1"), True)[0] if "golden" in k], [])
         self.assertEqual([k for k in keys(snap, message("x1", "critic"), True)[0] if "golden" in k], [])
-        self.assertIn("rem_golden_keep", keys(snap, message("x1", "manager"), True)[0])
+        self.assertIn("rem_golden_path", keys(snap, message("x1", "manager"), True)[0])
 
     def test_SES_the_session_being_opened_by_a_switch_has_seen_nothing(self):
         snap = seen_all(snapshot(BOARD))
@@ -407,12 +407,13 @@ class TestReminders(unittest.TestCase):
 
     def test_PRM_4_manager_lines(self):
         snap = seen_all(snapshot(gate("g1", text="Which split?"), BOARD))
-        self.assertEqual(keys(snap, message("x1", "manager"))[0], [])
-        got, _ = keys(snap, message("x1", "manager"), True)
-        self.assertEqual(got, ["rem_dependent_work", "rem_critic_boundary", "rem_manager_pause", "rem_message_critic",
-                               "rem_open_gates", "rem_golden_use", "rem_golden_keep", "rem_writing"])
-        refs, _ = reminders.lines(snap, message("x1", "manager"), Fixed(True))
+        m = message("x1", "manager")
+        refs, given = reminders.lines(snap, m, Fixed(True))
+        self.assertEqual([r.key for r in refs], [TextKey.REM_OPEN_GATES])
         self.assertIn("Still waiting for me: “Which split?”. Don't ask again", texts.reminder(snap, "manager", refs))
+        give(snap, "manager", **given)
+        self.assertEqual(keys(snap, m)[0], [])
+        self.assertEqual(keys(snap, m, True)[0], ["rem_team_status"])
 
     def test_decision_reminder_for_initial_and_followup_reviews_only(self):
         snap = seen_all(snapshot())
@@ -449,11 +450,11 @@ class TestReminders(unittest.TestCase):
         snap.golden = big
         self.assertEqual(keys(snap, message("x4", "manager"))[0], ["rem_golden_size"])
 
-    def test_golden_size_is_told_again_by_chance_while_it_stays_over(self):
+    def test_golden_size_is_quiet_while_it_stays_over(self):
         snap = seen_all(snapshot(GoldenBoard("/run/golden.md", "d1", chars=9000)))
         give(snap, "manager", golden_size="over")
         self.assertNotIn("rem_golden_size", keys(snap, message("x1", "manager"))[0])
-        self.assertIn("rem_golden_size", keys(snap, message("x2", "manager"), on=True)[0])
+        self.assertNotIn("rem_golden_size", keys(snap, message("x2", "manager"), on=True)[0])
         snap.golden = GoldenBoard("/run/golden.md", "d1", chars=100)
         self.assertNotIn("rem_golden_size", keys(snap, message("x3", "manager"), on=True)[0])
 
@@ -471,12 +472,27 @@ class TestReminders(unittest.TestCase):
         n = sum("ask me concisely in plain text" in texts.render(snap, message(f"x{i}", "worker-1")).text for i in range(2000))
         self.assertTrue(120 < n < 300, n)
 
-    def test_PRM_4_each_random_item_has_its_own_chance(self):
+    def test_search_limit_is_always_in_worker_reminders(self):
+        snap = snapshot()
+        for role in ("worker-1", "manager", "critic"):
+            for on in (False, True):
+                refs, _ = reminders.lines(snap, message("x1", role), Fixed(on))
+                reminder = texts.reminder(snap, role, refs)
+                self.assertEqual("timeout -k 5s 30s rg" in reminder, role == "worker-1")
+
+    def test_manager_routine_messages_get_one_status_line_one_time_in_five(self):
         snap = seen_all(snapshot(BOARD))
-        got = [texts.render(snap, message(f"x{i}", "manager")).text for i in range(2000)]
-        for text, chance in (("If work must wait for me", 0.10), ("Only <message", 0.3),
-                             ("Keep the golden board", 0.25), ("Be brief", 0.25)):
-            self.assertAlmostEqual(sum(text in x for x in got) / 2000, chance, delta=0.05, msg=text)
+        refs, _ = reminders.lines(snap, message("sample", "manager"), Fixed(True))
+        line = f"Team status: `{reminders.status_path(snap)}`. {reminders.writing_rules(Role.MANAGER)[0]}"
+        line += " Keep each <message> to a worker or critic short: give the next action and cite the relevant rubric or file."
+        self.assertEqual(texts.reminder(snap, "manager", refs).splitlines(), ["<system-reminder>", line, "</system-reminder>"])
+        selected = 0
+        for i in range(2000):
+            snap.agents["worker-1"].assignment = C.Assignment(str(i), f"New task {i}")
+            refs, _ = reminders.lines(snap, message(f"x{i}", "manager"), random.Random(f"x{i}"))
+            self.assertIn([r.key for r in refs], ([], [TextKey.REM_TEAM_STATUS]))
+            selected += bool(refs)
+        self.assertAlmostEqual(selected / 2000, 0.20, delta=0.025)
 
     def test_PRM_4_random_picks_come_from_the_given_source_and_repeat_on_replay(self):
         snap = snapshot(BOARD, workers=2)

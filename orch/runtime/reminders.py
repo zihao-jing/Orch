@@ -5,7 +5,6 @@ An open discussion gets an entry reminder once. Apply shows the team and review 
 """
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,7 +13,7 @@ from .contracts import (Agent, AgentStatus, DiscussionPhase, Gate, Message, Role
 
 PROMPTS = Path(__file__).with_name("prompts")
 
-# the chance per message. All are drawn for every message, in this order, so one never changes another
+# Keep the original draw order for worker and critic messages, including retired manager-only slots.
 CHANCES: Dict[TextKey, float] = {
     TextKey.REM_GOLDEN_USE: 0.25,
     TextKey.REM_GOLDEN_KEEP: 0.25,
@@ -65,7 +64,6 @@ def short(text: str, limit: int = 120) -> str:
 def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Dict[str, str]]:
     """The reminder lines of a message, and what to remember as given. rng: anything with random() and sample()."""
     agent = snap.agents.get(message.recipient)
-    due = {key: rng.random() < chance for key, chance in CHANCES.items()}
     if agent is None or message.key in NONE_FOR:
         return [], {}
     seen = given_to(agent)
@@ -78,13 +76,19 @@ def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Di
             if discussion.phase == DiscussionPhase.OPEN and seen.get("discussion") != mark:
                 return [TextRef(TextKey.REM_DISCUSSION),
                         TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap))})], {
-                            "discussion": mark, "team_status": status_digest(snap)}
+                            "discussion": mark}
             return [], {}
-        _pairs(snap, message, due, seen, out, given)
-        _manager(snap, message, due, seen, out, given)
-    elif agent.role == Role.CRITIC:
+        _pairs(snap, message, out)
+        _manager(snap, message, seen, out, given)
+        if not out and rng.random() < 0.20:
+            out.append(TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap)),
+                                                     "brevity": writing_rules(agent.role)[0]}))
+        return out, given
+    due = {key: rng.random() < chance for key, chance in CHANCES.items()}
+    if agent.role == Role.CRITIC:
         pass  # a critic sees its review request only: no state of the team
     elif agent.role == Role.WORKER:
+        out.append(TextRef(TextKey.REM_SEARCH_LIMIT))
         if due[TextKey.REM_ASK_AND_END]:
             out.append(TextRef(TextKey.REM_ASK_AND_END))
     else:
@@ -95,15 +99,9 @@ def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Di
     return out, given
 
 
-def _pairs(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
-           given: Dict[str, str]) -> None:
-    applying = message.key == TextKey.DISCUSSION_APPLY
-    digest = status_digest(snap)
-    if seen.get("team_status") != digest:
-        out.append(TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap))}))
-        given["team_status"] = digest
-    workers = [w.id for w in snap.workers if w.status != AgentStatus.FAILED and not w.stopped_by_user]
-    if applying:
+def _pairs(snap: Snapshot, message: Message, out: List[TextRef]) -> None:
+    if message.key == TextKey.DISCUSSION_APPLY:
+        workers = [w.id for w in snap.workers if w.status != AgentStatus.FAILED and not w.stopped_by_user]
         out.append(TextRef(TextKey.REM_WORKERS, {"workers": workers}))
         for w in snap.workers:
             out.append(TextRef(TextKey.REM_WORKER_LINE, worker_line(snap, w, message)))
@@ -115,20 +113,9 @@ def _pairs(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dic
             out.append(TextRef(TextKey.REM_CRITIC_BOUNDARY))
         else:
             out.append(TextRef(TextKey.REM_REVIEW_NEXT))
-        return
-    if message.key == TextKey.WORKER_INTERMEDIATE:
-        out.append(TextRef(TextKey.REM_JOB_UPDATE, {"worker": message.sender}))
-    if due[TextKey.REM_DEPENDENT_WORK]:
-        out.append(TextRef(TextKey.REM_DEPENDENT_WORK))
-    if due[TextKey.REM_CRITIC_BOUNDARY]:
-        out.append(TextRef(TextKey.REM_CRITIC_BOUNDARY))
-    unwatched = [w for w in workers if w in snap.watch and snap.watch[w].told_unwatched]
-    if unwatched and due[TextKey.REM_UNWATCHED]:
-        out.append(TextRef(TextKey.REM_UNWATCHED, {"workers": unwatched}))
 
 
-def _manager(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
-             given: Dict[str, str]) -> None:
+def _manager(snap: Snapshot, message: Message, seen: Dict[str, str], out: List[TextRef], given: Dict[str, str]) -> None:
     g = snap.golden
     if message.key == TextKey.DISCUSSION_APPLY:
         given["discussion"] = ""
@@ -142,25 +129,25 @@ def _manager(snap: Snapshot, message: Message, due: Dict[TextKey, bool], seen: D
     if message.key in (TextKey.REVIEW_RUBRIC_MISSING, TextKey.REVIEW_SCORE_LOW) or (
             message.key == TextKey.GATE_ANSWERS and message.text.values.get("decide_again")):
         out.append(TextRef(TextKey.REM_REVIEW_DECISION))
-    if due[TextKey.REM_MANAGER_PAUSE]:
-        out.append(TextRef(TextKey.REM_MANAGER_PAUSE))
-    if due[TextKey.REM_MESSAGE_CRITIC]:
-        out.append(TextRef(TextKey.REM_MESSAGE_CRITIC))
-        gates = [gate_line(x) for x in snap.open_gates()]
+    gates = list(snap.open_gates())
+    gate_ids = ",".join(sorted(g.id for g in gates))
+    if seen.get("open_gates", "") != gate_ids:
         if gates:
-            out.append(TextRef(TextKey.REM_OPEN_GATES, {"gates": gates}))
+            out.append(TextRef(TextKey.REM_OPEN_GATES, {"gates": [gate_line(g) for g in gates]}))
+        given["open_gates"] = gate_ids
     _checklist(snap, seen, out, given)
-    _golden(snap, due, seen, out, given)
-    if g.path and due[TextKey.REM_GOLDEN_KEEP]:
-        out.append(TextRef(TextKey.REM_GOLDEN_KEEP, {"path": g.path}))
+    if g.chars and seen.get("golden") != g.digest:
+        out.append(TextRef(TextKey.REM_GOLDEN_PATH, {"path": g.path}))
+        out.append(TextRef(TextKey.REM_GOLDEN_USE))
+        given["golden"] = g.digest
     over = g.chars > snap.settings.golden_limit > 0
-    if over and (seen.get("golden_size") != "over" or due[TextKey.REM_GOLDEN_SIZE]):  # once, then by chance while over
+    if over and seen.get("golden_size") != "over":
         out.append(TextRef(TextKey.REM_GOLDEN_SIZE, {"path": g.path, "chars": g.chars,
                                                      "limit": snap.settings.golden_limit}))
         given["golden_size"] = "over"
     elif not over and seen.get("golden_size") == "over":
         given["golden_size"] = ""  # the next growth is told again
-    if snap.night and (seen.get("night") != "on" or due[TextKey.REM_NIGHT]):
+    if snap.night and seen.get("night") != "on":
         out.append(TextRef(TextKey.REM_NIGHT))
         given["night"] = "on"
     elif not snap.night and seen.get("night") == "on":
@@ -174,19 +161,6 @@ def _checklist(snap: Snapshot, seen: Dict[str, str], out: List[TextRef], given: 
     if path and seen.get("checklist") != path:
         out.append(TextRef(TextKey.REM_CHECKLIST, {"path": path}))
         given["checklist"] = path
-
-
-def _golden(snap: Snapshot, due: Dict[TextKey, bool], seen: Dict[str, str], out: List[TextRef],
-            given: Dict[str, str]) -> None:
-    g = snap.golden
-    if not g.chars:
-        return
-    new = seen.get("golden") != g.digest
-    if new:
-        out.append(TextRef(TextKey.REM_GOLDEN_PATH, {"path": g.path}))
-        given["golden"] = g.digest
-    if new or due[TextKey.REM_GOLDEN_USE]:
-        out.append(TextRef(TextKey.REM_GOLDEN_USE))
 
 
 def status_path(snap: Snapshot) -> Path:
@@ -229,10 +203,6 @@ def team_status(snap: Snapshot) -> str:
             outcome = f", exit {job.exit_code}" if job.exit_code is not None else ""
             lines.append(f"- Job ({job.state}{outcome}): {job.label or job.id}")
     return redact("\n".join(lines) + "\n")
-
-
-def status_digest(snap: Snapshot) -> str:
-    return hashlib.sha256(team_status(snap).encode()).hexdigest()[:16]
 
 
 def worker_line(snap: Snapshot, w: Agent, message: Optional[Message] = None) -> Dict[str, Any]:

@@ -326,12 +326,11 @@ Nothing here is implemented yet.
 
 | Reminder | To | When |
 |---|---|---|
-| Team status | manager | Link the run’s `status.md` once on discussion entry. Discussion follow-ups carry no reminder block, even when status changes. Outside discussion, link on status change. Show all pairs on Apply and the reporting pair on a worker or critic handoff. |
-| Use the golden board's related rules | critic, manager | random, every few turns; and when the board changed |
-| How to message the critic; open gates if any | manager | random, about every one or two turns; not in a discussion |
-| Keep the golden board: add new lasting preferences and decisions, merge, remove | manager | random outside discussion |
+| Team status | manager | Link the run’s `status.md` once on discussion entry. Discussion follow-ups carry no reminder block, even when status changes. On routine manager messages outside discussion, make one 20% draw for a single line with the status link, the brevity rule, and a cue to keep worker and critic messages focused on the next action. Show all pairs on Apply and the reporting pair on a worker or critic handoff. |
+| Use the golden board's related rules | manager | on first use or change |
+| Open gates | manager | when the set of pending gates changes outside discussion |
 | Ask in plain text and end the turn | worker | random, low |
-| Writing rules (one brevity line; the rest sampled) | all | random |
+| Writing rules | all | in the system prompt; the manager also sees the brevity rule with its sampled status link, and workers and critics get sampled writing rules |
 
 - **PRM-5 Golden board.** Kept by the manager, read by the critic by path (given for a new or compacted session and when
   the board changed). Never given or mentioned to workers. Whoever assigns work writes the related rules into the

@@ -150,6 +150,10 @@
 
   // one line per agent output: the messages one turn of an agent wrote become one item, its parts in the order
   // written; the same text to several recipients is one part with all of them (rows: newest first)
+  function activityTime(m) {
+    return m.activity_at || Math.max(m.created || 0, m.ended || 0, m.sent_at || 0,
+      m.delivered_at || 0, m.taken_at || 0, m.answered_at || 0);
+  }
   function groupReplies(rows) {
     const out = [], byTurn = new Map();
     rows.forEach(m => {
@@ -162,16 +166,17 @@
     return out.map(list => {
       if (list.length === 1) return list[0];
       const parts = [];
-      list.slice().reverse().forEach(m => {
+      list.slice().reverse().sort((a, b) => (a.seq || 0) - (b.seq || 0)).forEach(m => {
         const same = parts.find(p => m.body && p.body === m.body && !m.text && !p.text && p.status === m.status && !m.drop && !p.drop);
         if (same) same.also = (same.also || []).concat(m.recipient);
         else parts.push({ ...m });
       });
-      if (parts.length === 1) return parts[0];
+      const activity_at = Math.max(...list.map(activityTime));
+      if (parts.length === 1) return { ...parts[0], activity_at };
       // the headline shows the part to the one above (you, the manager, the critic): it sums the output up
       const rank = p => ({ user: 0, manager: 1, critic: 2 })[p.recipient] ?? 3;
       const head = parts.reduce((a, b) => rank(b) < rank(a) ? b : a);
-      return { ...head, id: parts[0].id, parts };
+      return { ...head, id: parts[0].id, parts, activity_at };
     });
   }
 
@@ -424,7 +429,7 @@
     messageStatus, messageTone, isNotice, agentTags, pairOf, switchStatus, jobStatus, workerActions, sortedMessages, mergeMessages, talkLog,
     openGates, answeredWaiting, gateAnswer, newId, backoff, applyChoice, efforts, markdown, preview,
     progress, LEVELS, MESSAGE_PAGE, LIST_PAGE, messageLevel, latest, pageQuery, shortModel, characterSize,
-    messageException, awaitsAnswer, statusHint, groupReplies,
+    messageException, awaitsAnswer, statusHint, groupReplies, activityTime,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OrchLogic = api;

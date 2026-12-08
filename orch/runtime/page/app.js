@@ -293,7 +293,8 @@
       found();
       if (!old) {
         render();
-        const version = S.message_version ?? JSON.stringify(S.messages);
+        const turns = Object.values(S.turns || {}).map(t => [t.id, t.ended]);
+        const version = JSON.stringify([S.message_version ?? S.messages, turns]);
         if (headVersion !== version) { headVersion = version; loadTimeline(); }
         loadSide(false);
       }
@@ -864,6 +865,8 @@
       }
       if (a.status === "writing" && turn.status === "running" && !reply.delivered) {
         writing.set(a.id, reply);
+        reply.activity_at = Math.max(L.activityTime(reply), a.last_output || 0);
+        paintWritingViews(reply, "paintTime");
         if (a.last_output > turn.started) foldInputOnActivity(reply);
         if (reply.input === undefined) loadWritingInput(reply);
         if (reconnect || !reply.loaded) loadWritingEvents(reply);
@@ -950,6 +953,9 @@
     let textChanged = false, toolsChanged = false;
     for (const item of items) {
       if (item.turn !== reply.turn || !Number.isInteger(item.n)) continue;
+      if (item.k === "text" || item.k === "tool") {
+        reply.activity_at = Math.max(L.activityTime(reply), item.at || 0);
+      }
       if (item.k === "text" && !reply.chunks.has(item.n)) {
         reply.chunks.set(item.n, item);
         textChanged = true;
@@ -991,7 +997,7 @@
     }
     if (!old) {
       paintWritingViews(reply, "paint");
-      if ($("msearch").value.trim()) renderMessages();
+      if ($("msearch").value.trim() || $("messages").firstElementChild?.dataset.message !== reply.id) renderMessages();
     }
   }
 
@@ -1005,9 +1011,11 @@
 
   function writingRow(reply, view = reply.timelineView) {
     const preview = h("span", { class: "pv" });
+    const time = h("span", { class: "tm", title: "Latest activity" });
+    view.paintTime = () => { time.textContent = L.stamp(L.activityTime(reply), nowSrv()); };
     const tools = h("div", { class: "writing-tools" }), body = h("div", { class: "writing-text" });
     const row = h("details", { class: "msg writing-msg", data: { message: reply.id } },
-      h("summary", {}, h("span", { class: "tm", title: "Started writing" }, L.stamp(reply.created, nowSrv())),
+      h("summary", {}, time,
         h("span", { class: "route" }, h("b", {}, nm(reply.sender))), preview,
         h("span", { class: "st-slot" }, h("span", { class: "st wait" }, "Writing")),
         reply.model ? h("span", { class: "by", title: reply.model }, L.shortModel(reply.model)) : null),
@@ -1015,6 +1023,7 @@
     row.open = view.open;
     let rendered = null, renderedTools = null;
     view.paint = () => {
+      view.paintTime();
       preview.textContent = row.open ? "" : L.preview(reply.body || reply.toolLines[reply.toolLines.length - 1]) || "Waiting for text…";
       if (row.open && renderedTools !== reply.toolLines) {
         const top = tools.scrollTop, follow = tools.scrollHeight - top - tools.clientHeight < 20;
@@ -1096,6 +1105,7 @@
         messageContent(p, renderText)))
       : messageContent(m, renderText);
     const fb = h("div", { class: "fb" }, texts);
+    if (m.monitor_reply) fb.append(h("h4", {}, "Monitor reply"), md(m.monitor_reply));
     if (m.turn) {
       const getTurn = () => cached("api/turn?id=" + encodeURIComponent(m.turn) + (run ? "&run=" + encodeURIComponent(run) : ""));
       const sender = L.agentName(named, m.sender);
@@ -1127,10 +1137,11 @@
     const size = Number.isFinite(meta.input_chars) && Number.isFinite(meta.output_chars);
     const d = h("details", { class: cls.filter(Boolean).join(" "), data: { message: m.id } },
       h("summary", { title: [fullRoute, hint].filter(Boolean).join(" · ") },
-        h("span", { class: "tm", title: m.ended ? "Finished" : "Sent" }, L.stamp(m.ended || m.created, nowSrv())),
+        h("span", { class: "tm", title: "Latest activity" }, L.stamp(L.activityTime(m), nowSrv())),
         h("span", { class: "route" }, h("b", {}, L.agentName(named, m.sender)), m.via_cli ? h("small", { class: "mute", title: "Sent using orch tell" }, " · CLI") : null, m.silentOnly ? null : h("span", { class: "to" }, " → " + toText)),
         h("span", { class: "pv" }, parts.length > 1 ? h("span", { class: "count", title: parts.length + " messages from this output" }, parts.length) : null,
-          !m.body && L.messageSections(m)[0].orch ? orchBadge() : null, L.preview(m.body || L.messageText(m))),
+          !m.monitor_reply && !m.body && L.messageSections(m)[0].orch ? orchBadge() : null,
+          L.preview(m.monitor_reply ? "Monitor reply · " + m.monitor_reply : m.body || L.messageText(m))),
         h("span", { class: "st-slot" }, m.silentOnly ? h("span", { class: "st plain" }, "Not sent") : exception || L.messageStatus(odd) ? h("span", { class: "st " + L.messageTone(odd) + (exception ? "" : " plain"),
           title: hint }, exception || L.messageStatus(odd)) : null),
         h("span", { class: "by", title: meta.model ? "Written by " + meta.model : "" }, meta.model ? L.shortModel(meta.model) : ""),
@@ -1184,7 +1195,7 @@
     const { rows, remaining, busy, ready } = timeline;
     syncSilentTurns(rows);
     const search = $("msearch").value.trim().toLowerCase();
-    const oldest = remaining && rows.length ? rows[0].ended || rows[0].created : 0;
+    const oldest = remaining && rows.length ? L.activityTime(rows[0]) : 0;
     const silent = [...silentRows.values()].filter(m => m.ended >= oldest && !hiddenWho.has(m.sender)
       && (!m.draft || $("show-discussions").checked) && (!search || m.body.toLowerCase().includes(search)));
     const shown = rows.length + silent.length, total = shown + remaining;
@@ -1194,8 +1205,7 @@
     $("remaining").textContent = remaining + " older";
     $("message-count").textContent = ready ? (remaining ? shown + " of " + total : shown + (shown === 1 ? " message" : " messages")) : "Loading…";
     // the newest on top; older pages load below
-    const stored = L.groupReplies(rows.slice().reverse()).concat(silent)
-      .sort((a, b) => (b.ended || b.created || 0) - (a.ended || a.created || 0));
+    const stored = L.groupReplies(rows.slice().reverse()).concat(silent);
     for (const m of stored) {
       const reply = writing.get(m.sender);
       if (reply && reply.turn === m.turn) {
@@ -1215,7 +1225,7 @@
       if (matches(reply.body) || matches(reply.input) || reply.toolLines.some(matches)) extra.push(reply);
     }
     if (!ready && !extra.length) return;
-    const list = extra.length ? extra.concat(stored).sort((a, b) => (b.ended || b.created || 0) - (a.ended || a.created || 0)) : stored;
+    const list = extra.concat(stored).sort((a, b) => L.activityTime(b) - L.activityTime(a) || (b.seq || 0) - (a.seq || 0));
     patchRows($("messages"), list, m => m.chunks ? writingRow(m) : msgRow(m), m =>
       m.chunks ? JSON.stringify([m.id, nm(m.sender), m.model]) :
         JSON.stringify([m, nm(m.sender), nm(m.recipient), L.messageLevel(m, agents())]));
@@ -1241,21 +1251,15 @@
     renderMessages();
     try {
       const before = olderCount && view.rows.length ? view.rows[0].seq : 0;
-      const result = await requestTimeline(messageFilter(), olderCount || L.MESSAGE_PAGE, before);
+      const result = await requestTimeline(messageFilter(), olderCount || view.limit, before);
       if (timeline !== view || old) return;
       if (before) {
         view.rows = [...result.rows, ...view.rows];
         view.remaining = result.remaining;
         view.limit = view.rows.length;
       } else {
-        // Keep previously opened pages if the new head overlaps; a disconnected
-        // window starts over rather than silently skipping intervening messages.
-        const first = result.rows[0]?.id;
-        const overlap = view.rows.findIndex(m => m.id === first);
-        const ids = new Set(result.rows.map(m => m.id));
-        const kept = overlap < 0 || !result.remaining ? [] : view.rows.slice(0, overlap).filter(m => !ids.has(m.id));
-        view.rows = [...kept, ...result.rows].slice(-view.limit);
-        view.remaining = result.remaining + result.rows.length - view.rows.length;
+        view.rows = result.rows;
+        view.remaining = result.remaining;
       }
       view.ready = true;
     } catch (e) { if (timeline === view && !old) toast("Could not load messages."); }
@@ -1712,7 +1716,7 @@
     $("runstate").textContent = "Read only";
     const snapshotAgents = j.agents && !Array.isArray(j.agents);
     const team = snapshotAgents ? agentList(j.agents) : (j.agents || []);
-    const items = j.messages ? Object.values(j.messages).sort((a, b) => (a.ended || a.created) - (b.ended || b.created) || a.seq - b.seq) :
+    const items = j.messages ? Object.values(j.messages).sort((a, b) => L.activityTime(a) - L.activityTime(b) || a.seq - b.seq) :
       (j.tl_items || []).concat((j.chat || []).map(c => ({ ts: c.ts, from: c.role === "human" ? "You" : (c.who || c.role), to: "", text: c.text })))
         .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
     const archivedCard = a => h("div", { class: "agent" },

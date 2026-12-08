@@ -116,6 +116,7 @@ REMINDERS = [
     (K.REM_NIGHT_OVER, "manager", "Once when night mode ends."),
     (K.REM_DISCUSSION, "critic, manager", "When a discussion opens, then 40%."),
     (K.REM_ASK_AND_END, "worker", "10%."),
+    (K.REM_SEARCH_LIMIT, "worker", "Every message eligible for reminders."),
     (K.REM_WRITING, "manager, critic, worker", "25%: the first writing rule plus one at random."),
 ]
 
