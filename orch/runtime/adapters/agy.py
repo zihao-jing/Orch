@@ -16,7 +16,9 @@ work. A job runs as `<shell> -c <command>`, a child of agy leading its own proce
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -26,6 +28,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..contracts import (USER, AgentEvent, AgentSpec, Caps, Clock, ErrorClass, Job, JobEnded, JobNoticed, JobStarted,
@@ -196,14 +199,14 @@ class AgyAdapter(BaseAdapter):
         self.agent, self.system, self.joined = spec.agent, spec.system_prompt, True
         self.stopping, self.exited, self.turn_open, self.compacting, self.conv = False, False, False, False, ""
         self.want = session.session_id if session else ""
-        self.need_system = bool(spec.system_prompt) and session is None
+        self.need_system = bool(spec.system_prompt)
         self._forget()
         self.out_path, self.err_path, self.stream, self.off = out_path, err_path, name, 0
         self.proc = ProcRef(pid=self.pid, started=self.clock.now(), endpoint=fifo, output_file=out_path,
                             stream=name, read_pos="0")
         return self.proc
 
-    def reconnect(self, proc: ProcRef) -> bool:
+    def reconnect(self, proc: ProcRef, *, system_prompt: str = "") -> bool:
         self.proc = proc
         d = os.path.dirname(proc.endpoint)
         pid, lstart = self._read_pid(d)
@@ -212,7 +215,8 @@ class AgyAdapter(BaseAdapter):
         self.out_path, self.stream, self.err_path = proc.output_file, proc.stream, proc.output_file[:-6] + ".err"
         self.off = int(proc.read_pos or 0)
         self.stopping, self.exited, self.turn_open, self.compacting, self.want = False, False, False, False, ""
-        self.need_system, self.queue = False, deque()
+        self.system, self.queue = system_prompt, deque()
+        self.need_system = bool(system_prompt) and not self._system_was_sent()
         self._forget()
         self.conv = self._init_conv()  # the jobs of this process are read again from the transcript
         alive = pid == proc.pid and _alive(pid, lstart)
@@ -279,11 +283,24 @@ class AgyAdapter(BaseAdapter):
 
     # ------------------------------------------------------------------ input
 
+    def _system_was_sent(self) -> bool:
+        try:
+            sent = Path(self.out_path).with_suffix(".system.sha256").read_text()
+        except FileNotFoundError:
+            return False
+        return sent == hashlib.sha256(self.system.encode()).hexdigest()
+
     def send(self, message_id: str, text: str) -> None:
         if self.need_system:  # no system-prompt flag: it goes in front of the first message
             text = f"<system_instructions>\n{self.system}\n</system_instructions>\n\n{text}"
         self._write(text)
-        self.need_system = False
+        if self.need_system:
+            self.need_system = False
+            # The FIFO accepted the message. A missing or incomplete receipt only repeats instructions on reconnect.
+            try:
+                Path(self.out_path).with_suffix(".system.sha256").write_text(hashlib.sha256(self.system.encode()).hexdigest())
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Could not record the AGY prompt for %s: %s", self.agent, exc)
         self.queue.append(message_id)
 
     def _write(self, text: str) -> None:

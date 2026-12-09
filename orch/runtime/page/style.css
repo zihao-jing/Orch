@@ -63,10 +63,10 @@ p { margin: 0 0 8px; }
 .skip { position: absolute; left: -999px; }
 .skip:focus { left: 8px; top: 8px; z-index: 70; background: var(--panel); color: var(--accent); padding: 8px 12px; }
 
-.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(285px, 328px); gap: 20px; align-items: start; }
+main { --panel-gap: 20px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(285px, 328px); grid-template-rows: auto 1fr; gap: var(--panel-gap); align-items: start; min-height: 100vh; min-height: 100dvh; }
 .progress-card { grid-area: 1 / 1; }
-.timeline { grid-area: 2 / 1; }
-.resources { grid-area: 3 / 1 / 4 / -1; }
+.timeline { grid-area: 2 / 1; align-self: stretch; }
 .team-card { grid-area: 1 / 2 / span 2; }
 .workspace.team-folded { grid-template-columns: minmax(0, 1fr) 52px; }
 .team-folded .team-card { padding: 10px 4px; }
@@ -82,7 +82,7 @@ p { margin: 0 0 8px; }
 .icon.fold:hover { background: var(--surface); }
 .card { min-width: 0; background: var(--panel); border-radius: 12px; padding: 16px 19px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; margin-bottom: 12px; }
-.resources { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.resources { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: var(--panel-gap); }
 .resources summary { cursor: pointer; }
 .resources summary h2 { display: inline; margin-left: 4px; }
 .resources details[open] > div { padding-top: 12px; }
@@ -270,7 +270,10 @@ button.link.ms-reopen:hover { text-decoration: underline; }
 .ck .bx { flex: 0 0 16px; text-align: center; color: var(--warn); }
 .ck li.done .bx { color: var(--accent); }
 
-.timeline { min-height: 100vh; min-height: 100dvh; padding-bottom: 9px; }
+.timeline { display: flex; flex-direction: column; padding-bottom: 9px; max-height: 100vh; max-height: 100dvh; overflow-y: auto; }
+.timeline > :not(#messages) { flex: none; }
+#messages { flex: 1 1 auto; min-height: 4.5rem; overflow-y: auto; contain: size; }
+#messages:has(> .msg[open]) { contain: none; }
 .message-head { margin-bottom: 9px; }
 .mfilter { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .mfilter input { flex: 1 1 150px; width: auto; }
@@ -391,7 +394,7 @@ dialog .acts { justify-content: flex-end; margin-top: 12px; }
   .team { flex: 1; min-height: 0; }
 }
 @media (max-width: 880px) {
-  .workspace, .workspace.team-folded { grid-template-columns: minmax(0, 1fr); }
+  .workspace, .workspace.team-folded { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr; }
   .team-folded .team { flex-direction: row; flex-wrap: wrap; }
   .team-folded .team-card .section-head { justify-content: space-between; }
   .workspace > * { grid-area: auto; }
@@ -402,7 +405,7 @@ dialog .acts { justify-content: flex-end; margin-top: 12px; }
   header { min-height: 36px; margin-bottom: 8px; }
   .header-actions { flex-wrap: wrap; }
   .header-actions { gap: 5px; }
-  .workspace { gap: 12px; }
+  main { --panel-gap: 12px; }
   .card { padding: 12px; }
   .mfilter { gap: 5px; }
   .mfilter select { max-width: 43%; }

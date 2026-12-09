@@ -106,6 +106,31 @@ class TestBoardButtons(unittest.TestCase):
         box.fill("x")
         self.assertEqual(height(), small)
 
+    def test_messages_share_a_page_with_milestones_and_scroll_for_content(self):
+        self.page.locator("#msearch").fill("unmatched-search-value")
+        for width, height in [(1280, 900), (390, 844)]:
+            self.page.set_viewport_size({"width": width, "height": height})
+            workspace = self.page.locator("#workspace")
+            timeline = self.page.locator(".timeline")
+            self.assertAlmostEqual(workspace.bounding_box()["height"], height, delta=1)
+            self.assertLess(timeline.bounding_box()["height"], height - self.page.locator(".progress-card").bounding_box()["height"])
+            before = timeline.bounding_box()["height"]
+            messages = self.page.locator("#messages")
+            messages.evaluate("""(el, h) => {
+              el.innerHTML = '<details class="msg"><summary>Message</summary><p>Expanded text</p></details><div></div>';
+              el.lastChild.style.height = h + 'px';
+              el.querySelector('p').style.height = h + 'px';
+            }""", height)
+            self.assertEqual(timeline.bounding_box()["height"], before)
+            self.assertGreater(messages.evaluate("el => el.scrollHeight - el.clientHeight"), 0)
+            summary = messages.locator("summary")
+            summary.click()
+            self.assertAlmostEqual(timeline.bounding_box()["height"], height, delta=1)
+            self.assertGreater(messages.evaluate("el => el.scrollHeight - el.clientHeight"), 0)
+            summary.click()
+            self.assertEqual(timeline.bounding_box()["height"], before)
+            messages.evaluate("el => el.replaceChildren()")
+
     def test_hide_finished_tasks_and_restore_from_trash(self):
         board = self.page.locator(".ck-list")
         toggle = board.get_by_label("Hide finished tasks")

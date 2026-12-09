@@ -21,6 +21,7 @@ from ..config import ConfigError
 from . import contracts as C
 from . import recovery, routing, golden, labels, milestones, models, reminders, texts
 from .adapters.base import AdapterError, ProcessNotRunning
+from .adapters.agy import AgyAdapter
 from .adapters.claude import surviving_shell_jobs
 from .adapters.codex import CodexAdapter, codex_env
 from .adapters.opencode import OpenCodeAdapter
@@ -143,6 +144,7 @@ class Engine:
                 try:
                     choice = self._proc_choice(agent)
                     adapter = self._make_adapter(agent.id, choice)
+                    prompt = texts.system_prompt(self.store.snapshot(), agent.id, choice.backend)
                     if isinstance(adapter, CodexAdapter):
                         turn = self.store.snapshot().turns.get(agent.id)
                         boundary = agent.proc.read_pos.partition("/")[0]
@@ -153,12 +155,14 @@ class Engine:
                         session = agent.switch.new if agent.switch and choice.same(agent.switch.target) else agent.session
                         adapter.spec = self._spec(agent.id, choice, session, self.run_dir)
                         connected = adapter.reconnect(agent.proc, replay_boundary=replay_boundary)
+                    elif isinstance(adapter, AgyAdapter):
+                        connected = adapter.reconnect(agent.proc, system_prompt=prompt)
                     else:
                         connected = adapter.reconnect(agent.proc)
                     if connected:
                         self.store.set_agent(agent.id, caps=adapter.caps)
                     attached[agent.id] = (adapter, agent.proc, connected)
-                    self.store.system_prompts[agent.id] = texts.system_prompt(self.store.snapshot(), agent.id, choice.backend)
+                    self.store.system_prompts[agent.id] = prompt
                 except Exception as exc:
                     failures[agent.id] = (agent.proc, exc)
         if self.store.pending is not None:

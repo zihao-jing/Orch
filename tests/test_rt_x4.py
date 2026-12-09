@@ -531,6 +531,21 @@ class AgyProcessTest(Real, unittest.TestCase):
             self.a.start(self.spec("w1", bad), None)
         self.assertEqual(ctx.exception.error, ErrorClass.MISSING_CLI)
 
+    def test_reconnect_delivers_the_current_prompt_once_with_real_input(self) -> None:
+        ref = self.a.start(self.spec("w1", self.choice, "First prompt"), None)
+        poll(self.a, lambda events: any(isinstance(e, SessionChanged) for e in events))
+        for prompt, pending in [("First prompt", True), ("First prompt", False), ("Updated prompt", True)]:
+            adapter = AgyAdapter(self.clock)
+            try:
+                self.assertTrue(adapter.reconnect(ref, system_prompt=prompt))
+                self.assertEqual(adapter.need_system, pending)
+                with mock.patch.object(adapter, "_write", wraps=adapter._write) as write:
+                    adapter.send("message", "hello")
+                    expected = f"<system_instructions>\n{prompt}\n</system_instructions>\n\nhello" if pending else "hello"
+                    write.assert_called_once_with(expected)
+            finally:
+                adapter.detach()
+
 
 class CommandTest(Real, unittest.TestCase):
     """One process per turn: the prompt goes to stdin (or as configured), output is read when the process ends."""
