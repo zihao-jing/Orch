@@ -185,7 +185,7 @@ audit_points: 5             # at most this many points per audit
 
 MONITOR_YAML = """\
 role: monitor
-description: Watches the worker's long turns and jobs; reports evidence (never verdicts) to the critic.
+description: Summarizes assignments and checks progress on long-running work for the manager.
 model: qwen3.8-flash
 backup: deepseek-v4.1-flash
 """

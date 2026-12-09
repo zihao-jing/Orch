@@ -23,10 +23,15 @@ REPORT_LIMIT = 1500  # characters of a worker's report that reach the manager
 REVIEW_LIMIT = 4000  # of a critic's review
 
 
-def turn_file(snap: Snapshot, turn_id: str) -> str:
+def turn_output_path(turn_id: str) -> str:
     """Where the store keeps a turn's output: rounds/rNNN/tNN-agent.output.md."""
     rnd, _, stem = turn_id.partition("-")
-    return f"{snap.run.run_dir}/rounds/{rnd}/{stem}.output.md" if stem else ""
+    return f"rounds/{rnd}/{stem}.output.md" if stem else ""
+
+
+def turn_file(snap: Snapshot, turn_id: str) -> str:
+    path = turn_output_path(turn_id)
+    return f"{snap.run.run_dir}/{path}" if path else ""
 
 
 def cut_report(text: str, limit: int = REPORT_LIMIT) -> Tuple[str, bool]:
@@ -53,14 +58,19 @@ def recipients(to: str) -> List[str]:
     return list(dict.fromkeys(names)) or [to]
 
 
-def resolve(snap: Snapshot, sender: str, to: str) -> Tuple[Optional[str], Optional[Problem]]:
+def resolve(snap: Snapshot, sender: str, to: str, names: Optional[dict] = None) -> Tuple[Optional[str], Optional[Problem]]:
     """(recipient id or USER, None), (None, NO_RECIPIENT) for an address this sender may not use, or (None, None)
     for a name that is no open worker or agent (MSG-8)."""
     want = _norm(to)
     role = snap.agents[sender].role
     if want in _USER_WORDS:
         return (USER, None) if role == Role.MANAGER else (None, Problem.NO_RECIPIENT)
-    found = next((a for a in snap.agents.values() if want in (_norm(a.id), _norm(a.display))), None)
+    names = snap.team_names() if names is None else names
+    found = next((snap.agents[k] for k, alias in names.items() if alias == want), None)
+    if found is None:
+        numbered = re.fullmatch(r"(?:worker|critic)-\d+", want)
+        found = next((a for a in snap.agents.values() if want in (_norm(a.id), _norm(a.display))
+                      and (not numbered or a.id not in names)), None)
     critics = [c for c in snap.by_role(Role.CRITIC) if c.is_open]
     if found is None and want == "manager":
         found = snap.manager
@@ -70,7 +80,7 @@ def resolve(snap: Snapshot, sender: str, to: str) -> Tuple[Optional[str], Option
         found = snap.workers[0] if len(snap.workers) == 1 else None
     if found is None:
         return None, None
-    if found.id == sender or found.role in (Role.MONITOR, Role.AUDITOR):
+    if found.id == sender or found.role in (Role.MONITOR, Role.AUDITOR, Role.FIXER):
         return None, Problem.NO_RECIPIENT
     if role != Role.MANAGER:  # workers and critics answer the manager only, in plain text
         return None, Problem.NO_RECIPIENT
@@ -115,7 +125,7 @@ def decide(snap: Snapshot, event: Event, prior: Sequence[Action] = ()) -> List[A
 def _reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
     agent, turn = snap.agents.get(ev.agent), snap.turns.get(ev.agent)
     if (agent is None or turn is None or turn.reply is None or turn.status != TurnStatus.OK
-            or agent.role not in (Role.MANAGER, Role.CRITIC, Role.WORKER)):
+            or agent.role not in (Role.MANAGER, Role.CRITIC, Role.WORKER, Role.FIXER)):
         return []
     out = _Out(ev)
     if agent.role == Role.MANAGER and not turn.text.strip() and ev.meta.get("denied_tools"):
@@ -125,6 +135,11 @@ def _reply(snap: Snapshot, ev: TurnEnded) -> List[Action]:
         return out.actions
     if TextKey.HANDOVER_WRITE in turn.keys:
         return []
+    if agent.role == Role.FIXER:
+        text = turn.reply.text.strip()
+        if text and text != "<silent/>":
+            out.add(ToUser, out.message(agent.id, USER, text, turn=turn.id))
+        return out.actions
     if agent.role == Role.CRITIC and not snap.drafting(agent.id) and not set(turn.triggers) == {Trigger.USER_CHAT}:
         _worker(snap, out, agent, turn)  # a critic reports to the manager as a worker does
         _broken(snap, out, agent, turn, list(turn.reply.broken))
@@ -168,7 +183,7 @@ def _upper(snap: Snapshot, out: _Out, agent: Agent, turn) -> None:
     broken = list(reply.broken)
     sent: List[Message] = []
     for om, name in ((om, name) for om in reply.messages for name in recipients(om.to)):
-        to, problem = resolve(snap, me, name)
+        to, problem = resolve(snap, me, name, turn.team_names)
         if problem:
             broken.append(BrokenLabel(f'<message to="{name}">', problem, om.body))
         elif to is None:

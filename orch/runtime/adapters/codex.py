@@ -15,6 +15,7 @@ Rules of the app-server worth knowing here:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import select
 import shlex
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -221,6 +223,19 @@ class _Turn:
         self.last_item = ""
 
 
+def _socket_path(directory: str) -> str:
+    path = os.path.join(directory, "s.sock")
+    if len(os.fsencode(path)) < 104:
+        return path
+    # Unix socket addresses have a fixed byte limit; side sessions can exceed it.
+    root = f"/tmp/orch-sockets-{os.getuid()}"
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise AdapterError(f"Socket directory must be private: {root}")
+    return os.path.join(root, hashlib.sha256(os.fsencode(os.path.realpath(directory))).hexdigest()[:32] + ".sock")
+
+
 class CodexAdapter(BaseAdapter):
     backend = "codex"
     caps = Caps(sends_while_writing=True, reconnects=True, job_record=True, wakes_itself=False, receipts=True,
@@ -265,7 +280,7 @@ class CodexAdapter(BaseAdapter):
         self._reset()
         self._dir = os.path.join(spec.run_dir or ".", "cli", spec.agent)
         os.makedirs(self._dir, exist_ok=True)
-        self._sock_path = os.path.join(self._dir, "s.sock")
+        self._sock_path = _socket_path(self._dir)
         pid, ws = self._join_old()
         if ws is None:
             pid, ws = self._spawn(spec)
@@ -281,7 +296,7 @@ class CodexAdapter(BaseAdapter):
             self._ws = None
             ws.close()
             raise
-        self.proc = ProcRef(pid=pid, started=self._proc_started(pid), endpoint=self._sock_path,
+        self.proc = ProcRef(pid=pid, started=self._proc_started(pid), endpoint=self._sock_path, output_file=os.path.join(self._dir, "server.log"),
                             stream=self.thread_id, read_pos=self.cursor)
         return self.proc
 
@@ -390,8 +405,18 @@ class CodexAdapter(BaseAdapter):
 
     def _open_thread(self, session: Optional[SessionRef], open_uid: str) -> None:
         if session is None:
-            r = self._rpc("thread/start", self._thread_params())
+            if self.spec and self.spec.fork_from:
+                try:
+                    r = self._rpc("thread/fork", {**self._thread_params(), "threadId": self.spec.fork_from})
+                except _RpcError:
+                    r = self._rpc("thread/start", self._thread_params())
+            else:
+                r = self._rpc("thread/start", self._thread_params())
             self.thread_id = r["thread"]["id"]
+            if self.spec and self.spec.fork_from:
+                if self.thread_id == self.spec.fork_from:
+                    raise AdapterError("Fork returned the original thread")
+                self.cursor = self._tail()
             self._emit(SessionChanged, open_uid, session_id=self.thread_id, change=SessionChange.NEW)
         else:
             self.thread_id = session.session_id
@@ -432,7 +457,7 @@ class CodexAdapter(BaseAdapter):
 
     def reconnect(self, proc: ProcRef, *, replay_boundary: bool = False) -> bool:
         self._reset()
-        self._dir = os.path.dirname(proc.endpoint)
+        self._dir = os.path.dirname(proc.output_file or proc.endpoint)
         self.agent = os.path.basename(self._dir)  # run_dir/cli/<agent>/s.sock: a new adapter knows no spec
         self._sock_path, self.thread_id, self.cursor = proc.endpoint, proc.stream, proc.read_pos
         self.proc = proc
@@ -1040,7 +1065,7 @@ class CodexAdapter(BaseAdapter):
 
     def terminal_command(self, spec: AgentSpec, session: SessionRef) -> List[str]:
         o, c = spec.choice.options, spec.choice
-        sock = os.path.join(spec.run_dir or ".", "cli", spec.agent, "s.sock")
+        sock = _socket_path(os.path.join(spec.run_dir or ".", "cli", spec.agent))
         cmd = [str(o.get("executable", "codex")), "resume", "--remote", "unix://" + sock]
         # Remote resume inherits permissions from the server and rejects client overrides.
         conf = {}

@@ -9,8 +9,8 @@ target drifted step by step, and it tended to believe what a worker said about i
 ## The shape
 
 ```
-you ── manager ──┬── worker-1    critic-worker-1
-                 ├── worker-2    critic-worker-2
+you ── manager ──┬── worker-1    critic-1
+                 ├── worker-2    critic-2
                  └── ...
 ```
 
@@ -31,7 +31,9 @@ the rubric and the file names.
 
 ## Pairing
 
-A worker's critic is `critic-<worker>` when that agent exists. Otherwise the config's own critics are paired in
+The manager addresses numbered pairs as `worker-N` and `critic-N`. Deleting a pair closes the gap and tells the manager which names changed. Restoring it from Trash appends it to the team with its saved sessions. Session files and historical messages keep their original identities.
+
+Internally, a worker's critic is `critic-<worker>` when that agent exists. Otherwise the config's own critics are paired in
 registry order with the workers that have no named critic. A worker without any critic gets one made like the first
 critic (`workers._pair_up`, `workers.critic_for`). Adding, closing, reopening or deleting a worker does the same to
 its critic. `Snapshot.critic_of` and `Snapshot.worker_of` give the pairing; the dashboard lists each critic under its

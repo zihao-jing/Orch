@@ -88,7 +88,7 @@ class _Text:
         if a is None:
             return agent_id
         if self.role in (Role.CRITIC, Role.MANAGER) and a.role in (Role.WORKER, Role.CRITIC):
-            return agent_id  # the manager addresses workers and critics by id (docs/pairs.md)
+            return self.snap.team_names().get(agent_id, agent_id)
         if a.display and a.display != agent_id:
             return a.display
         return agent_id if a.role == Role.WORKER else f"the {a.role.value}"
@@ -109,6 +109,8 @@ class _Text:
             return self.name(str(v or ""))
         if name in PHRASES and not isinstance(v, (list, dict)):
             return _phrase(name, v)
+        if name in ("available", "workers"):
+            return ", ".join(self.name(x) for x in v or [])
         if name == "assignment":
             return str(v or "").rstrip(" .")
         if name == "choice" and isinstance(v, dict):
@@ -192,7 +194,7 @@ def _board(t: _Text) -> str:
 def _example(t: _Text) -> str:
     """A whole label for the reader to copy."""
     w = next((a.id for a in t.snap.by_role(Role.WORKER)), "worker-1")
-    return f'<message to="{w}">…</message>'
+    return f'<message to="{t.name(w)}">…</message>'
 
 
 def _is_worker(t: _Text, name: str) -> bool:
@@ -373,13 +375,13 @@ def _worker_line(t: _Text) -> str:
     c = t.get("pair") or {}
     pair = ""
     if c:
-        pair = f" | {c.get('id')}: {_phrase('status', c.get('status'))}" + (
+        pair = f" | {t.name(c.get('id'))}: {_phrase('status', c.get('status'))}" + (
             "; its review is unanswered" if c.get("open_report") else "")
         if c.get("assignment"):
             pair += f"; assigned: {c['assignment']}"
         if c.get("jobs"):
             pair += "; jobs: " + ", ".join(c["jobs"])
-    return f"{t.get('worker')}: {status}; {work}{report}{pair}"
+    return f"{t.name(t.get('worker'))}: {status}; {work}{report}{pair}"
 
 
 def _workers(t: _Text) -> str:
@@ -485,10 +487,12 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.MILESTONE_CHANGE_UNREADABLE: "I could not read the new list of milestones ({problem}). Please send the whole list "
                                    "again in the numbered form.",
     # monitor, discussion
+    K.FIXER_CHECK: "Inspect this Orch run for critical runtime faults. Repair a confirmed critical fault and briefly report what changed. Otherwise reply exactly <silent/>.",
+    K.ASSIGNMENT_SUMMARY: "Summarize the assignment for {agent} below in one line of at most 160 characters. Reuse its wording. Return only the summary.",
     K.MONITOR_CHECK: _monitor_check,
     K.DISCUSSION_APPLY: _discussion_apply,
     # reminder lines
-    K.REM_REVIEW_NEXT: "Record verified items. For fixes, send only the failing checks and file locations.",
+    K.REM_REVIEW_NEXT: "Record verified items. For re-review, send the failing checks, any passed checks affected by the fix, and file locations.",
     K.REM_TEAM_STATUS: lambda t: t.fill("Team status: `{path}`.") + (
         f" {t.get('brevity')} Keep each <message> to a worker or critic short: give the next action and cite the relevant rubric or file."
         if t.get("brevity") else ""),
@@ -551,7 +555,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
                                      + " finish or stop " + ("them" if _many(t) else "it") + " before closing the worker?"),
     K.ASK_JOBS_DELETE: lambda t: t.fill("{worker} has " + ("running jobs ({jobs}). Let them" if _many(t) else
                                                       "a running job ({jobs}). Let it")
-                                     + " finish or stop " + ("them" if _many(t) else "it") + " before deleting the worker for good?"),
+                                     + " finish or stop " + ("them" if _many(t) else "it") + " before moving the worker to Trash?"),
     K.ASK_JOB_TERMINAL: _ask_terminal,
     K.ASK_FORCE_SWITCH: _force,
     K.SMOKE_TEST: "This is a short test of your program. Reply with the single word OK and do nothing else.",
@@ -593,7 +597,7 @@ def render(snap: Snapshot, message: Message) -> Rendered:
         t = _Text(snap, message.text, message.recipient, message.body, given_to(agent) if agent else {})
         text = _compose(t)
         given.update(t.given)
-    if agent is None:
+    if agent is None or snap.run.side_chat:
         return Rendered(text)
     refs, shown = reminders.lines(snap, message, random.Random(message.id))
     given.update(shown)
@@ -618,7 +622,11 @@ def words(ref: TextRef, snap: Snapshot) -> str:
 
 def system_prompt(snap: Snapshot, agent: str) -> str:
     """Role, protocol and writing rules of an agent. Orch's own files, never a project's copy (PRM-2)."""
+    if snap.run.side_chat:
+        return snap.run.goal
     a = snap.agents[agent]
+    if a.role == Role.FIXER:
+        return _prompt("fixer.md", {}) + f"\nThe active run is at {snap.run.run_dir}.\n"
     values = {"critic": _Text(snap, TextRef(K.REM_MESSAGE_CRITIC), agent).critic,
               "golden_board": f"The golden board (`{_relative(snap, snap.golden.path)}`)" if snap.golden.path
               else "The golden board",

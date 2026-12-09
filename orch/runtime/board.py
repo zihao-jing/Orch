@@ -171,7 +171,7 @@ def _orch_note(m: Message) -> bool:
     key = str(m.text.key) if m.text else ""
     return m.sender == "orch" and (key.startswith(("note_", "rem_")) or key in {
         "silence_check", "gate_answers", "direct_message_notice", "checklist_unreadable",
-        "job_wakeup", "job_lost", "job_no_progress", "monitor_check", "monitor_report",
+        "job_wakeup", "job_lost", "job_no_progress", "monitor_check", "monitor_report", "fixer_check", "assignment_summary",
         "nobody_watches", "review_rubric_missing",
     })
 
@@ -186,6 +186,7 @@ class Board:
         self._lock = threading.Lock()
         self._at, self._state, self._hash, self.rev = -1e9, None, "", 0
         self._compact_cache = {}
+        self._side_views = {}
         self._finished_turns: Dict[str, Dict[str, Any]] = {}
         self.streams = threading.BoundedSemaphore(MAX_SSE)
 
@@ -264,6 +265,25 @@ class Board:
         return 200, reply
 
     # -- messages
+    def side_chat(self, agent: str, limit: str = "") -> Tuple[int, Dict[str, Any]]:
+        if Path(agent).name != agent or agent not in self.dashboard_state().get("agents", {}):
+            return 404, {"error": "Unknown agent"}
+        directory = self.run_dir / "side-chats" / agent
+        if not (directory / "state.json").is_file():
+            return 200, {"messages": [], "status": "", "more": False}
+        with self._lock:
+            if agent not in self._side_views:
+                self._side_views[agent] = Viewer(directory)
+            view = self._side_views[agent]
+        a = view.snapshot().agents[agent]
+        try:
+            count = max(1, int(limit or MESSAGE_PAGE))
+        except ValueError:
+            count = MESSAGE_PAGE
+        messages, more = view.messages(limit=count)
+        rows = [{"sender": m.sender, "body": m.body, "id": m.id} for m in messages if m.body]
+        return 200, {"messages": rows, "more": more, "status": a.failed_why or str(a.status)}
+
     def messages(self, q: Dict[str, List[str]]) -> Dict[str, Any]:
         """Paged messages without rendered inputs. The timeline also needs count and turn metadata."""
         def one(k: str, default: str = "") -> str:
@@ -728,6 +748,9 @@ def _handler(board: Board, preview_host: str = ""):
                 api = u.path[5:]
                 if api == "state":
                     self.js(board.dashboard_state() if one("view") == "board" else board.state())
+                elif api == "side-chat":
+                    status, data = board.side_chat(one("agent"), one("limit"))
+                    self.js(data, status)
                 elif api == "messages":
                     self.js(board.messages(q))
                 elif api == "message":

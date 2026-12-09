@@ -19,12 +19,12 @@ import yaml
 
 from ..config import ConfigError
 from . import contracts as C
-from . import golden, labels, milestones, models, reminders, texts
+from . import recovery, routing, golden, labels, milestones, models, reminders, texts
 from .adapters.base import AdapterError, ProcessNotRunning
 from .adapters.claude import surviving_shell_jobs
 from .adapters.codex import CodexAdapter, codex_env
 from .adapters.opencode import OpenCodeAdapter
-from .store import Store
+from .store import Store, StoreError
 
 LOG = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ class Engine:
         self._audited: SimpleQueue = SimpleQueue()  # (record) from the audit thread
         self._audit_stop = threading.Event()
         self._audit_rounds: Optional[int] = None  # snap.rounds when the last audit started
+        self._side_engines = {}
         self._audit_final = False  # the last audit started while the run was finished
         self._smoke_stop = threading.Event()
         self._smokes = set()
@@ -96,6 +97,13 @@ class Engine:
                 raise
             self._sync_team_status()
             self._fill_catalog()
+            if snap_or_none is None and not saved.run.side_chat:
+                for a in saved.agents.values():
+                    if a.is_open and (self.run_dir / "side-chats" / a.id / "state.json").is_file():
+                        try:
+                            self._side_chat(C.SideChat(agent=a.id))
+                        except (OSError, StoreError, ValueError, KeyError) as exc:
+                            LOG.warning("Could not reopen side chat for %s: %s", a.id, type(exc).__name__)
 
     def _fill_catalog(self) -> None:
         """MOD-1, 2: the models of the settings for the page now; their effort levels as each CLI lists them come later,
@@ -237,6 +245,7 @@ class Engine:
                             LOG.warning("Could not read route for %s (%s)", agent.id, type(exc).__name__)
                 self._event(C.Tick(at=now))
                 self._auto_audit()
+                self._compact_idle(now)
                 happened = True
             happened = self._flush_sends() or happened
             if happened:
@@ -266,6 +275,11 @@ class Engine:
             self._closed = True
             self._smoke_stop.set()
             self._audit_stop.set()
+            for side, stop, thread in self._side_engines.values():
+                stop.set()
+                thread.join()
+                side.close()
+            self._side_engines.clear()
             try:
                 for name in list(self.adapters):
                     self._detach(name)
@@ -392,7 +406,53 @@ class Engine:
     def _reply_path(self, command_id: str) -> Path:
         return self._command_dir() / "replies" / (hashlib.sha256(command_id.encode()).hexdigest() + ".json")
 
+    def _side_chat(self, command: C.SideChat) -> Dict[str, Any]:
+        snap = self.store.snapshot()
+        a = snap.agents.get(command.agent)
+        if snap.run.side_chat or not a or not a.is_open:
+            return {"ok": False, "shown": "This agent is closed."}
+        if a.id not in self._side_engines:
+            directory = self.run_dir / "side-chats" / a.id
+            side = Engine(directory, self.clock, self.factories,
+                          {**self.settings, "audit_every": 0, "list_models": False}, [routing.module(), recovery.module()])
+            initial = None
+            if not (directory / "state.json").exists():
+                # Capture context at branch creation even when the first question comes later.
+                recent, _ = self.store.messages(limit=8, agent=a.id)
+                context = [f"Private side chat with {a.display or a.id}. Answer the user directly. "
+                           "Your answers stay in this conversation.", "Project goal: " + snap.run.goal]
+                if a.assignment:
+                    original = self.store.message(a.assignment.message_id)
+                    context.append("Current assignment: " + C.redact(original.body if original else a.assignment.line)[:2400])
+                context.extend(f"{m.sender} to {m.recipient}: {C.redact(m.body)[:1200]}" for m in recent if m.body)
+                turn = snap.turns.get(a.id)
+                if turn and turn.text:
+                    context.append("Latest output: " + C.redact(turn.text)[-2400:])
+                run = C.RunInfo(id=snap.run.id + "-side-" + a.id, project=snap.run.project,
+                                workspace=snap.run.workspace, run_dir=str(directory), started=self.clock.now(),
+                                side_chat=True, fork_from=a.session.session_id if a.session else "",
+                                goal="\n".join(context))
+                role = C.Role.FIXER if a.role == C.Role.FIXER else C.Role.WORKER
+                copy = C.Agent(a.id, role, a.display, a.cwd, choice=self._session_choice(a), choices=list(a.choices),
+                               idle_since=self.clock.now())
+                initial = C.Snapshot(run=run, agents={a.id: copy})
+            side.start(initial)
+            stop = threading.Event()
+            thread = threading.Thread(target=side.run, args=(stop,), daemon=True)
+            try:
+                if initial:
+                    side._open(a.id, initial.agents[a.id].choice, None, "side-open")
+                thread.start()
+            except BaseException:
+                side.close()
+                raise
+            self._side_engines[a.id] = side, stop, thread
+        side = self._side_engines[a.id][0]
+        return side.submit(C.Chat(a.id, command.at, command.id, text=command.text)) if command.text.strip() else {"ok": True}
+
     def _command(self, command: C.UserCommand, confirm: Optional[Future] = None) -> Dict[str, Any]:
+        if isinstance(command, C.SideChat):
+            return self._side_chat(command)
         gates = ()
         if confirm is not None and isinstance(command, (C.DiscussionApply, C.GateAnswer)):
             gates = [g.id for g in self.store.snapshot().open_gates()]
@@ -436,7 +496,9 @@ class Engine:
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 LOG.warning("Cannot read command %s: %s", path.name, exc)
                 continue
-            self._command(command)
+            reply = self._command(command)
+            if isinstance(command, C.SideChat):
+                self._write(self._reply_path(command.id), json.dumps(reply))
             path.unlink(missing_ok=True)
             happened = True
             if self._stop_requested:
@@ -576,7 +638,8 @@ class Engine:
             if add is None:
                 raise ValueError("orch.config.add_worker is unavailable")
             try:
-                add(Path(self.store.snapshot().run.workspace), a.like, a.agent.id)
+                add(Path(self.store.snapshot().run.workspace), a.like, a.agent.id,
+                    **({"role": "fixer"} if a.agent.role == C.Role.FIXER else {}))
             except config.ConfigError as exc:  # a critic of a pair keeps its choices in the state (docs/pairs.md)
                 if a.agent.role != C.Role.CRITIC:
                     raise ValueError(str(exc)) from exc
@@ -768,8 +831,18 @@ class Engine:
         snap = self.store.snapshot()
         agent = snap.agents[name]
         resolved = self._resolved_choice(name, choice)
+        if agent.role == C.Role.FIXER:
+            options = dict(resolved.options)
+            if resolved.backend == "codex":
+                options.update(sandbox="danger-full-access", approval_policy="never")
+            elif resolved.backend == "agy":
+                options.update(dangerously_skip_permissions=True, sandbox=False)
+            elif resolved.backend in ("claude", "qoder", "qwen", "opencode"):
+                options.update(permission_mode="bypassPermissions")
+            resolved = replace(resolved, options=options)
+        parent = snap.run.fork_from if not session and not agent.sessions else ""
         return C.AgentSpec(name, agent.role, resolved, (session.cwd if session else "") or agent.cwd,
-                           texts.system_prompt(snap, name), str(run_dir))
+                           texts.system_prompt(snap, name), str(run_dir), parent)
 
     def _make_adapter(self, name: str, choice: C.Choice) -> C.Adapter:
         if choice.backend not in self.factories:
@@ -999,6 +1072,18 @@ class Engine:
             ev = C.EngineEvent(agent.id, intent.created, intent.id)
             message = C.Message(C.new_id("engine", ev), recipient=agent.id, text=C.TextRef(C.TextKey.SESSION_FRESH))
             self._perform(self.store.act(intent.id, [C.Send(message)]))
+
+    def _compact_idle(self, now: float) -> None:
+        snap = self.store.snapshot()
+        for a in snap.agents.values():
+            since = max([a.idle_since] + [j.ended for j in snap.jobs.values() if j.agent == a.id])
+            if not since or now - since < 29 * 60 or not a.session or a.session.compacted_at:
+                continue
+            if snap.compact_unavailable(a.id) or snap.waiting_for(a.id):
+                continue
+            cmd = C.CompactWorker(a.id, now, f"idle-compact/{a.id}/{a.session.session_id}/{since}")
+            if not self.store.handled(cmd.key):
+                self._event(cmd)
 
     def _start_compact(self, agent: C.Agent, intent: C.Intent) -> bool:
         adapter = self.adapters.get(agent.id)

@@ -377,7 +377,8 @@ class OpenCodeAdapter(BaseAdapter):
         old_sid, old_pos = self.sid, self._anchor
         sid = session.session_id if session else ""
         if sid:
-            status, data = self._call("GET", f"/api/session/{sid}")
+            prefix = "" if self.legacy else "/api"
+            status, data = self._call("GET", f"{prefix}/session/{sid}")
             if status == 404 and SESSION_GONE.search(_tag(data)):
                 self._reset_reading("")
                 self.sid = ""
@@ -391,7 +392,7 @@ class OpenCodeAdapter(BaseAdapter):
             changed = SessionChange.RESUMED
         else:
             sid = self._create(spec, agent)
-            self._write_info(system_pending=bool(spec.system_prompt) and not agent)
+            self._write_info(system_pending=bool(spec.system_prompt) and (not agent or bool(spec.fork_from) or self.legacy))
             (self.dir / "system.txt").write_text(spec.system_prompt or "")
         keep = sid == old_sid and bool(old_pos)
         self.sid = sid
@@ -416,6 +417,18 @@ class OpenCodeAdapter(BaseAdapter):
         return m
 
     def _create(self, spec: AgentSpec, agent: Optional[str]) -> str:
+        prefix = "" if self.legacy else "/api"
+        if spec.fork_from:
+            status, result = self._call("POST", f"{prefix}/session/{spec.fork_from}/fork", {})
+            if status in (200, 201) and isinstance(result, dict):
+                child = (result.get("data") or result).get("id")
+                if child and child != spec.fork_from:
+                    return child
+        if self.legacy:
+            status, result = self._call("POST", "/session", {"title": f"orch {spec.agent}"})
+            if status == 200 and isinstance(result, dict) and result.get("id"):
+                return result["id"]
+            raise _fail(status, result, "create session")
         body: Dict[str, Any] = {"location": {"directory": spec.cwd}, "title": f"orch {spec.agent}",
                                 "permissions": DENY + _tool_rules(spec.choice.options or {})}
         if spec.choice.model:

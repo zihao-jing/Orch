@@ -71,7 +71,7 @@
 
   // the text of a user or an agent as small Markdown, built as nodes
   function spanNodes(list) {
-    return list.map(s => s.t === "code" ? h("code", {}, s.s) : s.t === "b" ? h("b", {}, s.s) : s.t === "i" ? h("i", {}, s.s)
+    return list.map(s => s.t === "code" ? h("code", {}, s.s) : (s.t === "b" || s.t === "i") ? h(s.t, {}, spanNodes(s.children))
       : s.t === "path" ? h("button", { type: "button", class: "link file-path", title: "Copy path",
         "aria-label": "Copy path " + s.s, on: { click: () => copyPath(s.s) } }, s.s)
       : s.t === "a" ? h("a", { href: s.href, target: "_blank", rel: "noopener noreferrer" }, s.s) : s.s);
@@ -348,12 +348,15 @@
   // --------------------------------------------------------------------------------------------- rendering
   const agents = () => (S ? S.agents : {});
   const nm = id => L.agentName(agents(), id);
-  const ROLE = { manager: "Manager", critic: "Critic", worker: "Worker", monitor: "Monitor" };
+  const ROLE = { manager: "Manager", critic: "Critic", worker: "Worker", fixer: "Fixer", monitor: "Monitor" };
 
   // the manager, then each worker with its own critic right after it (docs/pairs.md), then the monitor
   function agentList(registry = agents()) {
-    const rank = { manager: 0, worker: 1, critic: 1, monitor: 3 };
-    const key = a => (a.role === "critic" ? L.pairOf(a, registry) || "~" + a.id : a.id);
+    const rank = { manager: 0, worker: 1, critic: 1, fixer: 2, monitor: 3 };
+    const key = a => {
+      const id = a.role === "critic" ? L.pairOf(a, registry) || "~" + a.id : a.id;
+      return registry[id]?.team_name || id;
+    };
     return Object.values(registry).filter(a => a.lifecycle !== "deleted" && a.role !== "auditor")
       .sort((x, y) => ((rank[x.role] ?? 9) - (rank[y.role] ?? 9))
         || key(x).localeCompare(key(y), undefined, { numeric: true })
@@ -430,7 +433,8 @@
   }
   function reviewText(text) {
     const box = h("div", { class: "md" }), blocks = L.markdown(text), latest = new Map();
-    const words = parts => parts.map(x => x.s).join("").trim().toLowerCase();
+    const plainText = parts => parts.map(x => x.children ? plainText(x.children) : x.s).join("");
+    const words = parts => plainText(parts).trim().toLowerCase();
     const keys = blocks.map((b, i) => {
       if (b.t !== "table" || !b.rows.length) return null;
       const head = b.head.map(words), score = head.findIndex(x => /^(score|rating|评分|得分|分数)$/.test(x));
@@ -591,7 +595,7 @@
         !name.toLowerCase().startsWith(role.toLowerCase()) ? h("span", { class: "agent-role" }, role) : null,
         h("span", { class: "agent-state", title: status }, status, lastActivity(a)),
         a.waiting ? h("span", { class: "agent-count", title: a.waiting + " message(s) wait for " + name }, String(a.waiting)) : null);
-    const tags = L.agentTags(a, S), assignment = assignmentText(a);
+    const tags = L.agentTags(a, S), assignment = a.assignment?.line;
     panel.append(h("div", { class: "agent-meta" },
       model ? h("span", { class: "model-name", title: modelDescription(a) }, L.shortModel(model)) : null,
       h("span", { class: "agent-when" }, status)));
@@ -644,6 +648,14 @@
           " · " + reason + " · " + change.model + (change.detail ? " · " + change.detail : "")));
       }
     }
+    if (a.role === "fixer" && a.lifecycle === "open") {
+      body.append(h("button", {type: "button", class: "link", on: {click: async () => {
+        const minutes = h("input", {type: "number", min: 0, step: 1, required: true, value: String(a.check_minutes || 0)});
+        const save = await modal("Runtime checks", h("label", {}, "Minutes between checks (0 turns them off)", minutes),
+          [{label: "Save", value: true, valid: () => minutes.reportValidity()}, {label: "Cancel", value: false}]);
+        if (save) await cmd("SetFixerTimer", {agent: a.id, minutes: Number(minutes.value)});
+      }}}, a.check_minutes ? "Check every " + a.check_minutes + " min" : "Set check timer"));
+    }
     body.append(agentActions(a, close));
     return body;
   }
@@ -669,9 +681,9 @@
         } } }, "Compact"));
     }
     if (a.role !== "monitor" && a.lifecycle === "open") controls.append(terminalLink(a));
-    if (a.role === "worker") L.workerActions(a).forEach(type => controls.append(h("button", { type: "button",
+    if (["worker", "fixer"].includes(a.role)) L.workerActions(a).forEach(type => controls.append(h("button", { type: "button",
       class: type === "WorkerDelete" ? "link danger-link" : "link",
-      title: { WorkerClose: "Close this worker and keep its session", WorkerReopen: "Reopen this worker in its saved session", WorkerDelete: "Permanently remove this worker from the team" }[type],
+      title: { WorkerClose: "Close this worker and keep its session", WorkerReopen: "Reopen this worker in its saved session", WorkerDelete: "Move this agent to Trash" }[type],
       on: { click: ev => workerAct(type, a, ev.currentTarget) } },
       { WorkerClose: "Close", WorkerReopen: "Reopen worker", WorkerDelete: "Delete" }[type])));
     if (a.lifecycle === "open") controls.append(a.stopped_by_user
@@ -700,7 +712,7 @@
       agentStatusDot(a, activeJobs(a.id)), h("span", { class: "rail-initial" }, railLabel(a)));
   }
   function railLabel(a) {
-    const n = (a.id.match(/(\d+)$/) || [])[1];
+    const n = ((a.team_name || a.id).match(/(\d+)$/) || [])[1];
     if (a.role === "worker") return "W" + (n || "1");
     return { manager: "Mgr", critic: "Cri", monitor: "Mon" }[a.role] || a.id.slice(0, 3);
   }
@@ -715,7 +727,7 @@
     renderTeam();
   }
   async function workerAct(type, a, btn) {
-    if (type === "WorkerDelete" && !(await confirmBox("Delete " + nm(a.id) + "?", "It cannot be opened again. Its messages stay in the record.", "Delete", "danger"))) return;
+    if (type === "WorkerDelete" && !(await confirmBox("Delete " + nm(a.id) + "?", "You can restore the saved session from Trash.", "Delete", "danger"))) return;
     cmd(type, { agent: a.id }, btn);
   }
   function syncTeamCardsButton(list) {
@@ -759,12 +771,14 @@
 
   // progress: milestones and the current checklist
   // the checklist shown under the milestones: the current one's, or the one picked on a card
-  let ckPick = null;
+  let ckPick = null, hideDone = store.get("orch-hide-done") === "1";
   function checklistList(ck) {
     if (ck.error === "missing") return h("p", { class: "mute" }, "The manager has not written the task board yet.");
     if (ck.error) return h("p", { class: "mute" }, "The task board cannot be read.");
     if (!(ck.steps || []).length) return h("p", { class: "mute" }, "The task board has no tasks yet.");
-    return h("ul", { class: "ck" }, ck.steps.map(step => [h("li", { class: "stepname" }, step.title),
+    const steps = hideDone ? ck.steps.filter(s => !s.done).map(s => ({...s, items: s.items.filter(i => !i[0])})) : ck.steps;
+    if (!steps.length) return h("p", {class: "mute"}, "All tasks are finished.");
+    return h("ul", { class: "ck" }, steps.map(step => [h("li", { class: "stepname" }, step.title),
       step.items.map(item => h("li", { class: item[0] ? "done" : "open" },
         h("span", { class: "bx", title: item[0] ? "Complete" : "To do" }, item[0] ? "✓" : "○"), h("span", {}, spanNodes(L.markdown(item[1])[0] ? L.markdown(item[1])[0].lines[0] : []))))]));
   }
@@ -779,7 +793,7 @@
     const ms = S.milestones || [], ck = S.checklist || {};
     const cur = ms.find(m => m.status === "current");
     const shown = ms.find(m => m.id === ckPick) || cur || ms.filter(m => m.status === "done").pop() || null;
-    paint($("progress"), JSON.stringify([ms, ck, shown && shown.id]), () => {
+    paint($("progress"), JSON.stringify([ms, ck, shown && shown.id, hideDone]), () => {
       if (!ms.length) return h("p", { class: "empty" }, "No milestones yet.");
       const [d, n] = L.progress(ck);
       const pick = m => { ckPick = m.id; renderProgress(); };
@@ -804,6 +818,9 @@
         }
         const box = foldBox("ck-list", ckOpen, "orch-checklist-open", "Task board",
           shown.title + (shown.status === "current" && n ? " · " + d + " of " + n + " done" : ""), v => { ckOpen = v; });
+        box.querySelector("summary").append(h("label", {class: "notes-switch"}, h("input", {type: "checkbox", checked: hideDone,
+          on: {change: ev => { hideDone = ev.target.checked; store.set("orch-hide-done", hideDone ? "1" : "0"); renderProgress(); }}}),
+          "Hide finished tasks"));
         if (shown.status === "current") box.append(checklistList(ck));
         else if (shown.checklist_path) {
           const holder = h("div", {}, h("p", { class: "mute" }, "Loading…"));
@@ -1024,7 +1041,7 @@
 
   function paintWritingViews(reply, method) {
     reply.timelineView[method]?.();
-    if ($("talk").hidden || who !== reply.sender) return;
+    if ($("talk").hidden || sideView || who !== reply.sender) return;
     const log = $("talklog"), near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
     reply.talkView[method]?.();
     if (near) log.scrollTop = log.scrollHeight;
@@ -1144,6 +1161,11 @@
 
   function msgRow(m, run, named = agents()) {
     const parts = m.parts || [m];
+    const recorded = Object.assign({}, ...parts.map(p => p.team_names || {}));
+    named = {...named};
+    for (const p of parts) for (const id of [p.sender, p.recipient, ...(p.also || [])]) {
+      if (named[id]) named[id] = {...named[id], team_name: recorded[id] || ""};
+    }
     const level = L.messageLevel(m, named), note = L.isNotice(m);
     const awaitsYou = parts.some(p => p.recipient === "user" && L.awaitsAnswer(p));
     const cls = ["msg", "level-" + level, parts.some(p => p.recipient === "user") ? "touser" : "", awaitsYou ? "awaiting" : "", note ? "notice-row" : m.orch_note ? "housekeeping" : ""];
@@ -1354,7 +1376,43 @@
     const n = S.inbox_seqs ? S.inbox_seqs.filter(seq => seq > seenSeq).length : messages().filter(m => m.recipient === "user" && m.seq > seenSeq && m.sender !== "orch").length;
     paint($("talkbadge"), String(n) + $("talk").hidden, () => n && $("talk").hidden ? h("span", { class: "badge" }, String(n)) : []);
   }
-  let talkPage;
+  let talkPage, sideView;
+  const draftKey = () => (sideView ? "side:" : "talk:") + who;
+  async function refreshSide(view = sideView) {
+    if (!view || view !== sideView || view.loading || $("talk").hidden) return;
+    view.loading = true;
+    try {
+      const data = await getJson("api/side-chat?agent=" + encodeURIComponent(view.agent) + "&limit=" + view.limit);
+      view.rows = data.messages;
+      view.more = data.more;
+      view.status = data.status;
+    } catch { view.status = "Could not load side chat."; }
+    finally { view.loading = false; }
+    if (sideView === view) renderTalk();
+  }
+  async function toggleSide() {
+    if (sideView) { sideView = null; renderTalk(true); return; }
+    const view = sideView = {agent: who, rows: [], limit: L.LIST_PAGE, status: "Opening…"};
+    renderTalk(true);
+    const reply = await cmd("SideChat", {agent: view.agent});
+    if (sideView !== view) return;
+    if (!reply?.ok) { sideView = null; renderTalk(true); return; }
+    refreshSide(view);
+  }
+  function renderPrivateTalk(view) {
+    const log = $("talklog"), near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+    const changed = paint(log, JSON.stringify(["side", who, view.more, view.rows]), () => view.rows.length ? [
+      view.more ? h("button", {type: "button", class: "link", on: {click: () => {
+        view.limit += L.LIST_PAGE; refreshSide(view);
+      }}}, "Show more") : null, view.rows.map(m => h("div", {class: "cm" + (m.sender === "user" ? " me" : "")},
+        h("div", {class: "w"}, m.sender === "user" ? "You" : nm(m.sender)),
+        h("div", {class: "b"}, md(m.body))))] :
+      h("p", {class: "empty"}, "Private side chat. Write below."));
+    if (changed && near) log.scrollTop = log.scrollHeight;
+    $("talk-h").textContent = "Side chat with";
+    $("talkstatus").textContent = view.status || "";
+    busy($("talksend"), sendingTalk.has(draftKey()));
+  }
   async function fetchTalk(view, older = false) {
     if (view.busy) return;
     view.busy = true;
@@ -1394,9 +1452,15 @@
     if (ids.indexOf(who) < 0) who = ids[0] || "manager";
     paint($("talkwho"), JSON.stringify(ids.map(nm)), () => ids.map(i => h("option", { value: i }, nm(i))));
     if ($("talkwho").value !== who) $("talkwho").value = who;
-    if (force || $("talkin").dataset.who !== who) { $("talkin").dataset.who = who; $("talkin").value = drafts["talk:" + who] || ""; }
+    if (sideView && sideView.agent !== who) sideView = null;
+    const key = draftKey();
+    if (force || $("talkin").dataset.who !== key) { $("talkin").dataset.who = key; $("talkin").value = drafts[key] || ""; fitTalkInput(); }
+    $("sidechat").setAttribute("aria-pressed", String(!!sideView));
+    $("sidechat").textContent = sideView ? "Main chat" : "Side chat";
+    $("talkacts").hidden = $("talkinfo").hidden = !!sideView;
     renderBadge();
     if ($("talk").hidden) return;
+    if (sideView) { renderPrivateTalk(sideView); return; }
     const a = S.agents[who] || {}, disc = S.discussions[who];
     const mgrId = Object.values(S.agents).find(x => x.role === "manager");
     const paged = !!S.message_version;
@@ -1421,7 +1485,7 @@
     }), log.map(m => {
       const me = m.sender === "user";
       return h("div", { class: "cm" + (me ? " me" : "") + (L.isNotice(m) ? " note" : "") },
-        h("div", { class: "w" }, (me ? "You" : nm(m.sender)) + " - " + L.stamp(m.created, nowSrv()) + (me ? " - " + L.messageStatus(m) : "")),
+        h("div", { class: "w" }, (me ? "You" : m.team_names?.[m.sender] || L.agentName({[m.sender]: {...agents()[m.sender], team_name: ""}}, m.sender)) + " - " + L.stamp(m.created, nowSrv()) + (me ? " - " + L.messageStatus(m) : "")),
         h("div", { class: "b" }, messageContent(m)));
     }), live ? writingRow(live, live.talkView) : null] : h("p", { class: "empty" }, paged && talkPage.busy ? "Loading…" : "Nothing yet. Write below."));
     if (force && live && !changed) {
@@ -1438,7 +1502,6 @@
     const changing = discussionChanges.has(who);
     const sending = sendingTalk.has(who);
     busy($("talksend"), sending);
-    $("talksend").textContent = sending ? "Sending…" : "Send";
     const latest = all.filter(m => m.sender === "user").at(-1);
     const ack = acknowledgedTalk.get(who);
     if (ack !== undefined && latest && latest.seq > ack) acknowledgedTalk.delete(who);
@@ -1493,18 +1556,20 @@
   }
   async function sendTalk() {
     const agent = who, input = $("talkin"), value = input.value, text = value.trim();
-    if (!text || sendingTalk.has(agent)) return;
+    const view = sideView, key = draftKey();
+    if (!text || sendingTalk.has(view ? key : agent)) return;
     const previous = latestSeq();
-    sendingTalk.add(agent);
+    sendingTalk.add(view ? key : agent);
     renderTalk();
     try {
-      const r = await cmd("Chat", { agent, text });
+      const r = await cmd(view ? "SideChat" : "Chat", { agent, text });
       if (r?.ok) {
-        if (!r.queued) acknowledgedTalk.set(agent, previous);
-        if (drafts["talk:" + agent] === value) clearDraft("talk:" + agent);
-        if (who === agent && input.value === value) input.value = "";
+        if (!view && !r.queued) acknowledgedTalk.set(agent, previous);
+        if (drafts[key] === value) clearDraft(key);
+        if (draftKey() === key && input.value === value) { input.value = ""; fitTalkInput(); }
+        if (view) refreshSide(view);
       }
-    } finally { sendingTalk.delete(agent); renderTalk(); }
+    } finally { sendingTalk.delete(view ? key : agent); renderTalk(); }
   }
 
   // model window
@@ -1540,8 +1605,10 @@
     }
     addRow();
     const more = h("button", { type: "button", class: "link", on: { click: addRow } }, "Add another batch");
-    const body = h("div", {}, list, more);
-    const result = await modal("Add workers", body, [{ label: "Add workers", value: "add", cls: "pri",
+    const role = h("select", {"aria-label": "Agent role"},
+      h("option", {value: "worker"}, "Worker with critic"), h("option", {value: "fixer"}, "Fixer"));
+    const body = h("div", {}, field("Role", role), list, more);
+    const result = await modal("Add agents", body, [{ label: "Add agents", value: "add", cls: "pri",
       valid: () => rows.every(({ count }) => {
         if (Number.isSafeInteger(Number(count.value)) && Number(count.value) > 0) return true;
         count.focus(); count.reportValidity(); return false;
@@ -1554,7 +1621,7 @@
       for (const { model, count, effort } of rows) {
         for (let i = 0; i < Number(count.value); i++) {
           trigger.textContent = "Adding " + (sent + 1) + " of " + total + "…";
-          const reply = await submit({ type: "WorkerAdd", id: L.newId(), like: like?.id || "",
+          const reply = await submit({ type: "WorkerAdd", id: L.newId(), role: role.value || "worker", like: like?.id || "",
             model_id: model.value, effort: model.value && effort.children.length ? effort.value : "" }, null, true);
           if (!reply?.ok) {
             toast(sent + " of " + total + " requests accepted. " +
@@ -1564,8 +1631,8 @@
           sent++; queued ||= !!reply.queued;
         }
       }
-      toast(queued ? "Submitted requests for " + total + " workers." : "Added " + total + (total === 1 ? " worker." : " workers."));
-    } finally { trigger.textContent = "Add worker"; busy(trigger, false); loadState(); }
+      toast(queued ? "Submitted requests for " + total + " agents." : "Added " + total + (total === 1 ? " agent." : " agents."));
+    } finally { trigger.textContent = "Add agent"; busy(trigger, false); loadState(); }
   }
   function openModel(id) {
     const build = () => {
@@ -1769,6 +1836,12 @@
   }
 
   // ------------------------------------------------------------------------------------------------ wiring
+  function fitTalkInput() {
+    const input = $("talkin");
+    if ($("talk").hidden) return;
+    input.style.height = "auto";
+    input.style.height = Math.min(window.innerHeight * .48, Math.max(44, input.scrollHeight + 2)) + "px";
+  }
   function wireTalkResize() {
     const grip = $("talkresize"), input = $("talkin");
     let drag = null;
@@ -1797,13 +1870,16 @@
 
   function wire() {
     wireTalkResize();
+    window.addEventListener("resize", fitTalkInput);
     for (const d of [$("dlg"), $("dlg2")]) dismissOnBackdrop(d, () => d.close());
     dismissOnBackdrop($("talk"), closeTalk);
     $("talkbtn").addEventListener("click", () => openTalk());
     $("talkclose").addEventListener("click", closeTalk);
+    $("sidechat").addEventListener("click", toggleSide);
+    setInterval(() => refreshSide(), 2000);
     $("talksend").addEventListener("click", sendTalk);
     $("talkwho").addEventListener("change", e => { who = e.target.value; renderTalk(true); markSeen(); });
-    $("talkin").addEventListener("input", e => { drafts["talk:" + who] = e.target.value; saveDrafts(); });
+    $("talkin").addEventListener("input", e => { drafts[draftKey()] = e.target.value; fitTalkInput(); saveDrafts(); });
     $("talkin").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTalk(); } });
     document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("talk").hidden && !$("dlg").open && !$("dlg2").open) closeTalk(); });
     document.addEventListener("click", e => document.querySelectorAll("details.menu[open]").forEach(menu => {
@@ -1829,6 +1905,17 @@
     $("runsbtn").addEventListener("click", runs);
     $("addworker").addEventListener("click", addWorker);
     $("teamcards").addEventListener("click", toggleTeamCards);
+    $("trash").addEventListener("click", () => {
+      const box = h("div");
+      function refresh() {
+        const deleted = Object.values(agents()).filter(a => ["worker", "fixer"].includes(a.role) && a.lifecycle === "deleted");
+        paint(box, JSON.stringify(deleted.map(a => a.id)), () => deleted.length ? deleted.map(a =>
+          h("div", {class: "row"}, nm(a.id), h("button", {class: "link", type: "button",
+            on: {click: act("WorkerRestore", {agent: a.id})}}, "Restore"))) : h("p", {}, "Trash is empty."));
+      }
+      refresh();
+      modal("Trash", box, [{label: "Close", value: ""}], refresh);
+    });
     $("teamfold").addEventListener("click", () => setTeamFolded(!teamFolded));
     $("changems").addEventListener("click", changeMilestones);
     $("themebtn").addEventListener("click", () => {

@@ -115,6 +115,7 @@ class Role(_Str):
     WORKER = "worker"
     MONITOR = "monitor"
     AUDITOR = "auditor"
+    FIXER = "fixer"
 
     @classmethod
     def _missing_(cls, value: object) -> Optional["Role"]:
@@ -364,6 +365,8 @@ class TextKey(_Str):
     JOB_NO_PROGRESS = "job_no_progress"  # JOB-6
     JOBS_STOPPED = "jobs_stopped"  # no longer sent: the critic's reminder shows the worker's state (kept for stored data)
     # monitor
+    FIXER_CHECK = "fixer_check"
+    ASSIGNMENT_SUMMARY = "assignment_summary"
     MONITOR_CHECK = "monitor_check"
     MONITOR_REPORT = "monitor_report"  # supervisor to the critic
     # discussion and terminal
@@ -465,6 +468,8 @@ TEXT_VALUES: Dict[TextKey, Tuple[str, ...]] = {
     TextKey.NOBODY_WATCHES: ("worker",),
     TextKey.JOB_NO_PROGRESS: ("worker", "job", "minutes"),
     TextKey.JOBS_STOPPED: ("worker", "jobs"),
+    TextKey.FIXER_CHECK: (),
+    TextKey.ASSIGNMENT_SUMMARY: ("agent", "message_id"),
     TextKey.MONITOR_CHECK: ("worker", "status", "minutes", "assignment", "live_file"),
     TextKey.MONITOR_REPORT: ("worker", "health", "minutes"),
     TextKey.DISCUSSION_APPLY: ("request", "milestone_change"),  # request: the user's own words with Apply, or "";
@@ -697,6 +702,7 @@ class Message:
     rendered: str = ""  # [engine] the exact text sent, reminder included; a resend uses it again
     given: Dict[str, str] = field(default_factory=dict)  # [engine] Rendered.given; into SessionRef.given when taken
     discussion_chat: Optional[bool] = None  # user chat at send time; older records use the receiving turn
+    team_names: Dict[str, str] = field(default_factory=dict)  # public names at send time
     via_cli: bool = False  # critic dispatch through orch tell rather than a reply tag
 
     @property
@@ -719,8 +725,9 @@ class Message:
 class Assignment:
     """The latest message the critic sent a worker (WRK-1)."""
     message_id: str
-    line: str = ""  # its first line, cut to 160 characters
+    line: str = ""  # first line until the monitor replaces it with a summary
     at: float = 0.0
+    summary_requested: bool = False
 
 
 @dataclass
@@ -815,6 +822,9 @@ class Agent:
 
     queued_model: Optional[Choice] = None
     model_history: List[ModelChange] = field(default_factory=list)
+    check_minutes: int = 0  # fixer timer, zero when disabled
+    next_check: float = 0.0
+    team_order: int = 0  # explicit position for added and restored pairs
     route_digest: str = ""  # hash of the effective connection settings, never the credentials
 
     @property
@@ -921,6 +931,7 @@ class Turn:
     error: Optional[ErrorClass] = None
     detail: str = ""  # the error's text
     reported_model: str = ""  # model reported during this turn
+    team_names: Optional[Dict[str, str]] = None  # addresses known to the manager when this turn started
 
 
 @dataclass
@@ -1088,6 +1099,8 @@ class RunInfo:
     audit_running: bool = False  # an audit runs now
     started: float = 0.0
     version: str = ""  # Orch's version
+    side_chat: bool = False
+    fork_from: str = ""
 
 
 def _paired_name(snap: "Snapshot", critic: str) -> bool:
@@ -1134,6 +1147,22 @@ class Snapshot:
     def critic(self) -> Optional[Agent]:
         """The first critic. Each worker has its own (critic_of); kept for old data and simple runs."""
         return next(iter(self.by_role(Role.CRITIC)), None)
+
+    def team_position(self, a: Agent) -> int:
+        match = re.fullmatch(r"worker-(\d+)", a.id)
+        return a.team_order or (int(match[1]) if match else 0)
+
+    def team_names(self) -> Dict[str, str]:
+        """Routable names for numbered pairs; immutable IDs own their files and sessions."""
+        names = {}
+        numbered = [w for w in self.by_role(Role.WORKER) if w.lifecycle != Lifecycle.DELETED
+                    and re.fullmatch(r"worker(?:-\d+)?", w.id)]
+        for number, worker in enumerate(sorted(numbered, key=self.team_position), 1):
+            names[worker.id] = f"worker-{number}"
+            critic = self.critic_of(worker.id)
+            if critic:
+                names[critic.id] = f"critic-{number}"
+        return names
 
     def critic_of(self, worker: str) -> Optional[Agent]:
         """A worker's own critic (docs/pairs.md): `critic-<worker>` if there is one; else the config's critics without
@@ -1510,6 +1539,12 @@ class CriticTell(Chat):
 
 
 @dataclass(frozen=True)
+class SideChat(UserCommand):
+    """Open the private branch, optionally send a message."""
+    text: str = ""
+
+
+@dataclass(frozen=True)
 class GateAnswer(UserCommand):
     """Answers one gate, of any kind. Nothing given: closes a pause or operational gate."""
     handler: ClassVar[str] = "gates"
@@ -1527,6 +1562,13 @@ class WorkerAdd(UserCommand):
     like: str = ""
     model_id: str = ""
     effort: str = ""
+    role: Role = Role.WORKER
+
+
+@dataclass(frozen=True)
+class SetFixerTimer(UserCommand):
+    handler: ClassVar[str] = "supervisor"
+    minutes: int = 0
 
 
 @dataclass(frozen=True)
@@ -1538,6 +1580,11 @@ class WorkerClose(UserCommand):
 
 @dataclass(frozen=True)
 class WorkerReopen(UserCommand):
+    handler: ClassVar[str] = "workers"
+
+
+@dataclass(frozen=True)
+class WorkerRestore(UserCommand):
     handler: ClassVar[str] = "workers"
 
 
@@ -1965,6 +2012,7 @@ class SetLifecycle(Action):
     emitters: ClassVar[Tuple[str, ...]] = ("workers",)
     agent: str = ""
     lifecycle: Lifecycle = Lifecycle.OPEN
+    restore: bool = False
 
 
 @dataclass(frozen=True)
@@ -2000,6 +2048,22 @@ class CountRound(Action):
 class ResetSilence(Action):
     """Work restarted. Store: silence.tries 0."""
     emitters: ClassVar[Tuple[str, ...]] = ("supervisor",)
+
+
+@dataclass(frozen=True)
+class FixerSchedule(Action):
+    emitters: ClassVar[Tuple[str, ...]] = ("supervisor",)
+    agent: str = ""
+    minutes: int = 0
+    due: float = 0
+
+
+@dataclass(frozen=True)
+class AssignmentSummary(Action):
+    emitters: ClassVar[Tuple[str, ...]] = ("supervisor",)
+    agent: str = ""
+    message_id: str = ""
+    line: str = ""
 
 
 @dataclass(frozen=True)
@@ -2053,7 +2117,7 @@ class CommandReply(Action):
     """The result of a UserCommand, returned to whoever sent it. `choices`: ok is False and the same command is to be
     sent again (new id) with one of them: {"label", "set": {field: value}}."""
     emitters: ClassVar[Tuple[str, ...]] = ("recovery", "models", "workers", "routing", "gates", "discussion",
-                                           "terminal", "milestones", "engine")
+                                           "terminal", "milestones", "supervisor", "engine")
     command_id: str = ""
     ok: bool = True
     text: Optional[TextRef] = None
@@ -2095,6 +2159,7 @@ class AgentSpec:
     cwd: str = ""
     system_prompt: str = ""
     run_dir: str = ""  # the adapter keeps its pipe, output file and pid file in run_dir/cli/<agent>/
+    fork_from: str = ""
 
 
 class Adapter(Protocol):
@@ -2338,6 +2403,7 @@ def _load(tp: Any, v: Any) -> Any:
 #        version = CONTRACT_VERSION, rev (added by J: changes with every change)
 # POST /api/command  {"type": "WorkerClose", "id": "...", "agent": "worker-2", ...}   one UserCommand (to_dict form)
 #        -> 200 reply_json(); 400 {"ok": false, "error": "..."} for an unknown type or bad fields
+# GET  /api/side-chat?agent=                   private branch messages and status
 # GET  /api/messages?before=<seq>&limit=&q=&agent=   {"messages": [Message without rendered], "more": bool}
 # GET  /api/message?id=                        {"message": Message with rendered}
 # GET  /api/turn?id=                           today's turn file (old runs too)
@@ -2385,8 +2451,10 @@ def public_state(snap: Snapshot, *, dashboard: bool = False) -> Dict[str, Any]:
             # Older gates only recorded the turn. Recover its inputs while those messages are still in the snapshot.
             inputs = (m for m in snap.messages.values() if m.reply_turn == g.source_turn)
             d["gates"][g.id]["context"] = to_dict(snap.question_context(g.agent, inputs))
+    names = snap.team_names()
     for aid, a in snap.agents.items():
         p = d["agents"][aid]
+        p["team_name"] = names.get(aid, "")
         p["choice"], p["choices"] = a.choice.public(), [c.public() for c in a.choices]
         p["sessions"], p["proc"] = len(a.sessions), a.proc is not None
         p.pop("session_key")

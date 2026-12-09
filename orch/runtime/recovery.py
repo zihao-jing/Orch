@@ -439,6 +439,8 @@ class _Decide:
             self.add(AdvanceSwitch(replace(sw, step=F, step_at=self.now, error=why)))
         self.hold(a, HoldReason.SEND_FAILED)
         self.release(a, HoldReason.SWITCH)
+        if a.role == Role.FIXER and not a.failed_why:
+            self.send(USER, TextKey.NOTE_AGENT_FAILED, {"agent": a.id, "why": why}, kind=ToUser)
         if a.role not in WORKING:  # the monitor: the supervisor tells the manager (REC-10)
             return
         if not a.failed_why:  # else it never worked since they were told

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from rt_helpers import C, CLAUDE, T0, agent, snapshot
 from orch.runtime.adapters.mock import ALL_CAPS, FakeClock, MockAdapter, MockCLI, Reply
+from orch.runtime import routing, supervisor, workers
 from orch.runtime.board import Board
 from orch.runtime.engine import Engine
 
@@ -84,6 +85,138 @@ class EngineTest(unittest.TestCase):
         with patch.object(adapter, "compact") as compact:
             self.assertFalse(engine.submit_dashboard(replace(command, id="busy-worker"))["ok"])
             compact.assert_not_called()
+
+    def test_private_side_chat_survives_reopen(self):
+        cli, worker = self.cli()
+        engine = self.engine([worker])
+        cli.script(Reply("private answer", after=0))
+        command = C.SideChat(worker.id, self.clock.now(), "side-1", text="private question")
+        self.assertTrue(engine.submit(command)["ok"])
+        side = engine._side_engines[worker.id][0]
+        side.step()
+        self.assertEqual([m.body for m in side.messages()[0]], ["private question", "private answer"])
+        self.assertFalse(engine.messages()[0])
+        engine.close()
+        engine = self.engine()
+        self.assertTrue(engine.submit(command)["ok"])
+        self.assertEqual(len(engine._side_engines[worker.id][0].messages()[0]), 2)
+        self.assertFalse(engine.messages()[0])
+
+    def test_trash_restore_keeps_sessions_and_routes_current_pair_names(self):
+        pair = [agent("worker-1", proc=None), agent("critic", proc=None),
+                agent("worker-2", proc=None), agent("critic-worker-2", role="critic", proc=None)]
+        engine = self.engine(pair + [agent("manager", proc=None, stopped_by_user=True)], modules=[workers.module()])
+        names_at_start = engine.store.snapshot().team_names()
+        self.assertTrue(engine.submit(C.WorkerDelete("worker-1", id="delete"))["ok"])
+        snap = engine.store.snapshot()
+        self.assertEqual(routing.resolve(snap, "manager", "worker-1"), ("worker-2", None))
+        self.assertEqual(routing.resolve(snap, "manager", "critic-1"), ("critic-worker-2", None))
+        self.assertEqual(routing.resolve(snap, "manager", "worker-1", names_at_start), (None, None))
+        self.assertTrue(any("critic-2 → critic-1" in m.body for m in engine.messages()[0]))
+        self.assertTrue(engine.submit(C.WorkerRestore("worker-1", id="restore"))["ok"])
+        snap = engine.store.snapshot()
+        self.assertEqual(snap.team_names()["worker-1"], "worker-2")
+        self.assertEqual(snap.team_names()["critic"], "critic-2")
+        self.assertEqual(snap.agents["worker-1"].session.session_id, pair[0].session.session_id)
+        self.assertTrue(snap.agents["critic"].is_open)
+
+    def test_add_fixer_from_dashboard_writes_reloadable_role(self):
+        import yaml
+        _, worker = self.cli()
+        engine = self.engine([worker])
+        workspace = self.path / "project"
+        folder = workspace / ".orch" / "agents" / worker.id
+        folder.mkdir(parents=True)
+        (folder / "agent.yaml").write_text("role: worker\nmodel: haiku\n")
+        engine.store.configure(run=replace(engine.store.snapshot().run, workspace=str(workspace)))
+        board = Board(engine, self.path)
+        status, reply = board.command({"type": "WorkerAdd", "role": "fixer", "id": "add-fixer"})
+        self.assertEqual((status, reply["ok"]), (200, True))
+        fixer = engine.store.snapshot().agents[reply["data"]["agent"]]
+        self.assertEqual(fixer.role, C.Role.FIXER)
+        self.assertIsNone(engine.store.snapshot().critic_of(fixer.id))
+        config = yaml.safe_load((folder.parent / fixer.id / "agent.yaml").read_text())
+        self.assertEqual((config["role"], config["fresh_session"]), ("fixer", "never"))
+
+    def test_side_chat_while_main_is_busy(self):
+        main_cli, worker = self.cli()
+        engine = self.engine([worker])
+        main_cli.script(Reply("main answer", after=60))
+        self.chat(engine, "main task")
+        engine.step()
+        branch_cli = MockCLI(self.clock, worker.id)
+        branch_cli.script(Reply("private answer", after=0))
+        self.factories["claude"] = lambda: MockAdapter(self.clock, branch_cli)
+        self.assertTrue(engine.submit(C.SideChat(worker.id, id="private", text="a question"))["ok"])
+        side = engine._side_engines[worker.id][0]
+        side.step()
+        self.assertEqual(branch_cli.starts[0][0].fork_from, main_cli.session_id)
+        self.assertIn("main task", branch_cli.starts[0][0].system_prompt)
+        self.assertEqual(engine.store.snapshot().agents[worker.id].status, C.AgentStatus.WRITING)
+        self.assertEqual([m.body for m in engine.messages()[0]], ["main task"])
+        status, data = Board(engine, self.path).side_chat(worker.id)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["body"] for m in data["messages"]], ["a question", "private answer"])
+
+    def test_fixer_timer_survives_restart_and_quiet_result_stays_private(self):
+        cli, fixer = self.cli("fixer-1")
+        engine = self.engine([fixer])
+        self.assertTrue(engine.submit(C.SetFixerTimer(fixer.id, id="timer", minutes=2))["ok"])
+        engine.close()
+        engine = self.engine()
+        cli.script(Reply("<silent/>", after=0))
+        self.clock.advance(119)
+        engine.step()
+        self.assertFalse(cli.sent)
+        self.clock.advance(engine.tick_s)
+        engine.step()
+        engine.step()
+        self.assertEqual(len(cli.sent), 1)
+        self.assertIn("critical runtime", cli.sent[0][1])
+        self.assertFalse([m for m in engine.messages()[0] if m.recipient == C.USER])
+        self.assertTrue(engine.submit(C.SetFixerTimer(fixer.id, id="off", minutes=0))["ok"])
+        self.clock.advance(120)
+        engine.step()
+        self.assertEqual(len(cli.sent), 1)
+
+    def test_monitor_summary_preserves_original_and_ignores_late_answers(self):
+        cli, monitor = self.cli("monitor")
+        worker = agent("worker-1", proc=None, stopped_by_user=True)
+        manager = agent("manager", proc=None, stopped_by_user=True)
+        engine = self.engine([worker, manager, monitor], modules=[supervisor.module()])
+        def assign(mid, text):
+            engine.store.act(mid, [C.Send(C.Message(mid, manager.id, worker.id, text))])
+        assign("old", "First task")
+        cli.script(Reply("Old summary", after=30), Reply("Review parser edge cases", after=0))
+        self.clock.advance(6)
+        engine.step()
+        assign("new", "Review parser edge cases and finish the checks. " * 8)
+        self.clock.advance(30)
+        engine.step()
+        self.assertNotEqual(engine.store.snapshot().agents[worker.id].assignment.line, "Old summary")
+        self.clock.advance(6)
+        engine.step()
+        engine.step()
+        self.assertEqual(engine.store.snapshot().agents[worker.id].assignment.line, "Review parser edge cases")
+        self.assertIn("Review parser edge cases", (self.path / "status.md").read_text())
+        self.assertGreater(len(engine.message("new").body), 160)
+
+    def test_idle_compaction_once_after_29_minutes(self):
+        cli, worker = self.cli()
+        engine = self.engine([worker])
+        cli.script(Reply("Done", after=0))
+        self.chat(engine, "job")
+        engine.step()
+        with patch.object(engine.adapters[worker.id], "compact", wraps=engine.adapters[worker.id].compact) as compact:
+            self.clock.advance(1739)
+            engine._compact_idle(self.clock.now())
+            compact.assert_not_called()
+            self.clock.advance(1)
+            engine._compact_idle(self.clock.now())
+            engine.step()
+            self.clock.advance(1800)
+            engine._compact_idle(self.clock.now())
+            compact.assert_called_once()
 
     def test_MOD_1_a_started_orch_lists_the_models_of_its_settings(self):
         engine = self.engine([agent("worker-1")], list_models=False,

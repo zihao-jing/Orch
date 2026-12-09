@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .contracts import (Agent, AgentStatus, DiscussionPhase, Gate, Message, Role, Snapshot, SwitchStep, TextKey, redact,
                         TextRef)
+from .routing import turn_output_path
 
 PROMPTS = Path(__file__).with_name("prompts")
 
@@ -80,7 +81,7 @@ def lines(snap: Snapshot, message: Message, rng: Any) -> Tuple[List[TextRef], Di
             return [], {}
         _pairs(snap, message, out)
         _manager(snap, message, seen, out, given)
-        if not out and rng.random() < 0.20:
+        if not out and rng.random() < 0.10:
             out.append(TextRef(TextKey.REM_TEAM_STATUS, {"path": str(status_path(snap)),
                                                      "brevity": writing_rules(agent.role)[0]}))
         return out, given
@@ -182,18 +183,28 @@ def _team_state(agent: Agent) -> str:
 
 
 def team_status(snap: Snapshot) -> str:
+    names = snap.team_names()
     lines = ["# Team status", "", f"Run `{snap.run.id}`"]
     for a in snap.agents.values():
         if a.role not in (Role.WORKER, Role.CRITIC) or not a.is_open:
             continue
         pair = snap.critic_of(a.id) if a.role == Role.WORKER else snap.worker_of(a.id)
-        lines.extend(["", f"## {a.id}", "", f"- Status: {_team_state(a)}"])
+        lines.extend(["", f"## {names.get(a.id, a.id)}", "", f"- Status: {_team_state(a)}"])
         if pair:
-            lines.append(f"- Paired with: {pair.id}")
+            lines.append(f"- Paired with: {names.get(pair.id, pair.id)}")
         if a.assignment:
             lines.append(f"- Assignment: {a.assignment.line}")
         if a.open_report:
-            lines.append(f"- Report awaiting a response: {a.open_report}")
+            report = snap.messages.get(a.open_report)
+            line = "- No direct reply from the manager since this report."
+            if report:
+                excerpt = short(redact(report.body.strip().split("\n\n", 1)[0]), 180)
+                if excerpt:
+                    line += f" Report excerpt: {excerpt}"
+                path = turn_output_path(report.turn)
+                if path:
+                    line += f" [Full report](<{path}>)"
+            lines.append(line)
         jobs = snap.open_jobs(a.id)
         latest = max((j for j in snap.jobs.values() if j.agent == a.id and not j.open),
                      key=lambda j: j.ended, default=None)

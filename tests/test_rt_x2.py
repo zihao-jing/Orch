@@ -99,6 +99,23 @@ class TestOpen(Rig):
         self.assertTrue(os.path.exists(os.path.join(self.dir, "cli", "worker-1", "pid")))
         self.assertEqual(proc.pid, ad._popen.pid)
 
+    def test_fork_sets_replay_cursor_and_long_side_paths_reconnect(self):
+        spec = replace(self.spec(), run_dir=os.path.join(self.dir, "nested-" * 18))
+        ad = self.adapter()
+        proc = ad.start(spec, None)
+        self.assertLess(len(os.fsencode(proc.endpoint)), 104)
+        ad.detach()
+        reopened = self.adapter()
+        self.assertTrue(reopened.reconnect(proc))
+        self.assertEqual(reopened.agent, spec.agent)
+        branch = self.adapter()
+        branch.spec = replace(spec, fork_from=proc.stream)
+        with patch.object(branch, "_rpc", side_effect=[{"thread": {"id": "child"}}, {"data": [{"id": "before"}]}]) as rpc:
+            branch._open_thread(None, "open")
+        self.assertEqual(branch.cursor, "before/")
+        self.assertEqual(rpc.call_args_list[0].args[0], "thread/fork")
+        self.assertEqual(rpc.call_args_list[0].args[1]["threadId"], proc.stream)
+
     def test_capabilities_match_the_probe(self):
         caps = make("codex", FakeClock()).caps
         self.assertTrue(caps.sends_while_writing and caps.reconnects and caps.job_record and caps.shares_terminal)

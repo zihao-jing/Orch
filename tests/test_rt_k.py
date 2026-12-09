@@ -287,7 +287,7 @@ class Txt { constructor(t) { this.nodeType = 3; this.text = String(t); } get tex
 class El {
   constructor(tag) {
     created.add(String(tag).toUpperCase());
-    this.tagName = String(tag).toUpperCase(); this.nodeType = 1; this.children = []; this.attrs = {}; this.dataset = {};
+    this.tagName = String(tag).toUpperCase(); this.nodeType = 1; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {};
     this.listeners = {}; this.parent = null; this.hidden = false; this.value = ''; this.checked = false; this.open = false;
     this.className = ''; this.scrollTop = 0; this.scrollHeight = 0; this.clientHeight = 0; this.returnValue = ''; this.disabled = false;
   }
@@ -358,6 +358,7 @@ async function fetchStub(url, opt) {
         inbox_seqs: [], message_version: String(rows.length)});
     }
     return json(state); }
+  if (url.startsWith('api/side-chat')) return json({status: 'idle', messages: [{id:'s1',sender:'manager',body:'Private reply'}]});
   if (url.startsWith('api/golden')) return json({text: 'Always be kind.', digest: 'd1', path: '/x'});
   if (url.startsWith('api/audit_notes')) return json({text: 'my notes', digest: 'n1', path: '/y'});
   if (url.startsWith('api/audit')) return json({report: 'All fine.', running: false});
@@ -390,7 +391,7 @@ const win = {
   OrchLogic: require(path.join(dir, 'logic.js')),
   localStorage: {getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }},
   sessionStorage: {getItem: () => null, setItem: () => {}},
-  matchMedia: () => ({matches: false}), addEventListener() {},
+  innerHeight: 800, matchMedia: () => ({matches: false}), addEventListener() {},
 };
 const sandbox = {window: win, document: doc, fetch: fetchStub, EventSource: ES, navigator: {clipboard: {writeText: text => { clipboard.push(text); return Promise.resolve(); }}},
   setTimeout: (f, ms) => setTimeout(f, Math.min(ms || 0, 5)), clearTimeout, setInterval: () => 0, URLSearchParams, console, Date, JSON, Math,
@@ -561,7 +562,7 @@ global.SC = {
     assert.strictEqual($('nightbtn').attrs['aria-pressed'], 'true');
     setReply(() => ({ok:true}));
     await click($('addworker')); assert.ok($('dlg').open);   // the model to start it on
-    await click(byText($('dlg-a'), 'Add workers')); assert.strictEqual(lastPost().type, 'WorkerAdd');
+    await click(byText($('dlg-a'), 'Add agents')); assert.strictEqual(lastPost().type, 'WorkerAdd');
     await click($('stopbtn')); assert.ok($('dlg').open);
     await click(byText($('dlg-a'), 'Stop agents')); assert.deepStrictEqual([lastPost().type, lastPost().agents], ['StopAgents', []]);
     await click($('updatebtn')); await click(byText($('dlg-a'), 'Update')); assert.strictEqual(lastPost().type, 'UpdateOrch');
@@ -569,9 +570,9 @@ global.SC = {
   },
   async addWorkerModel({assert, $, byText, click, lastPost}) {
     await click($('addworker'));
-    const sel = $('dlg-b').all().find(e => e.tagName === 'SELECT');   // the first: the model
+    const sel = $('dlg-b').all().find(e => e.attrs['aria-label'] === 'Model');
     sel.value = 'alpha'; sel.fire('change');
-    await click(byText($('dlg-a'), 'Add workers'));
+    await click(byText($('dlg-a'), 'Add agents'));
     assert.deepStrictEqual([lastPost().type, lastPost().model_id, lastPost().effort], ['WorkerAdd', 'alpha', 'low']);
   },
   async workerBatches({assert, $, byText, click, posts, setReply}) {
@@ -583,7 +584,7 @@ global.SC = {
     assert.strictEqual(models.length, 2);
     models.forEach((m, i) => { m.value = i ? 'beta' : 'alpha'; m.fire('change'); });
     panel.all().filter(e => e.attrs['aria-label'] === 'Effort')[1].value = 'high';
-    const counts = panel.querySelectorAll('input'), add = byText($('dlg-a'), 'Add workers');
+    const counts = panel.querySelectorAll('input'), add = byText($('dlg-a'), 'Add agents');
     counts[0].value = '2'; counts[1].value = '0';
     counts[1].reportValidity = () => {};
     await click(add); assert.ok($('dlg').open); assert.strictEqual(posts.length, 0);
@@ -593,7 +594,7 @@ global.SC = {
     await click($('addworker'));
     panel.querySelector('input').value = '4';
     setReply(() => ({ok: posts.length === 4, shown: 'Model unavailable.'}));
-    await click(byText($('dlg-a'), 'Add workers'));
+    await click(byText($('dlg-a'), 'Add agents'));
     assert.strictEqual(posts.length, 5);
     assert.ok($('toast').textContent.includes('1 of 4 requests accepted'));
   },
@@ -624,6 +625,24 @@ global.SC = {
     assert.strictEqual(posts.length, 2); assert.strictEqual(lastPost().jobs, 'stop');
     assert.notStrictEqual(posts[0].id, posts[1].id);
   },
+  async privateTalk({assert, $, byText, click, lastPost, posts, type}) {
+    await click($('talkbtn'));
+    const input = $('talkin');
+    input.scrollHeight = 96; type(input, 'Main draft');
+    assert.strictEqual(input.style.height, '98px');
+    await click($('sidechat'));
+    assert.strictEqual(lastPost().type, 'SideChat');
+    assert.strictEqual(input.value, '');
+    assert.ok($('talklog').textContent.includes('Private reply'));
+    type(input, 'Private question'); await click($('talksend'));
+    assert.deepStrictEqual([lastPost().type, lastPost().text], ['SideChat', 'Private question']);
+    assert.ok(!byText($('talklog'), 'Send to main'));
+    await click($('sidechat')); assert.strictEqual(input.value, 'Main draft');
+    assert.deepStrictEqual(posts.map(p => p.type), ['SideChat', 'SideChat']);
+    assert.ok(!$('talklog').textContent.includes('Private reply'));
+    input.scrollHeight = 20; type(input, 'x');
+    assert.strictEqual(input.style.height, '44px');
+  },
   async talk({assert, $, click, lastPost, type, byText, clipboard, getState, refresh, posts, setReply, settle}) {
     await click($('talkbtn')); assert.ok(!$('talk').hidden);
     assert.ok($('talklog').textContent.includes('Hello manager'));
@@ -653,7 +672,7 @@ global.SC = {
     $('talkin').fire('keydown', {key: 'Enter'});
     $('talkin').fire('keydown', {key: 'Enter'});
     assert.ok($('talksend').disabled);
-    assert.strictEqual($('talksend').textContent, 'Sending…');
+    assert.strictEqual($('talksend').attrs['aria-busy'], 'true');
     type($('talkin'), 'next draft');
     finish({ok: true}); await settle();
     assert.strictEqual(posts.length, 1);
@@ -837,16 +856,18 @@ global.SC = {
     await open(detail('mr'));
     assert.ok(!fold(detail('mr'), 'Input').open && !fold(detail('mr'), 'Whole Output').open);
     const path = '/shared/full_6_cases/README (final).md';
-    state.messages.mr.body = '[README](file://' + path + ')';
+    state.messages.mr.body = '**[README](file://' + path + ')** and [**report**](file:///shared/report.md)';
     await refresh();
     const pathButton = box => box.querySelectorAll('button').find(b => b.textContent === path);
+    const boldLinks = detail('mr').querySelectorAll('b').map(el => el.querySelector('button')).filter(Boolean);
+    assert.deepStrictEqual(boldLinks.map(el => el.textContent), [path, '/shared/report.md']);
     await click(pathButton(detail('mr')));
     await click($('talkbtn'));
     await click(pathButton($('talklog')));
     assert.deepStrictEqual(clipboard, [path, path]);
   },
   async restoredFilters({assert, $, byText, gets}) {
-    assert.strictEqual(byText($('who'), 'Critic').attrs['aria-pressed'], 'false');
+    assert.strictEqual(byText($('who'), 'Critic 1').attrs['aria-pressed'], 'false');
     assert.strictEqual($('msearch').value, 'Hello manager');
     assert.strictEqual($('orch-notes').checked, false);
     assert.strictEqual($('show-discussions').checked, false);
@@ -876,10 +897,10 @@ global.SC = {
     await click($('older'));
     assert.strictEqual(ids().length, 83);
     assert.ok($('message-pages').hidden);
-    await click(byText($('who'), 'Critic'));   // one chip per agent: the critic's lines go
+    await click(byText($('who'), 'Critic 1'));   // one chip per agent: the critic's lines go
     assert.ok(ids().length < 83 && ids().every(id => getState().messages[id].sender !== 'critic'));
     assert.deepStrictEqual(JSON.parse(store['orch-message-hidden']), ['critic']);
-    await click(byText($('who'), 'Critic')); assert.strictEqual(ids().length, 30);   // back on; a filter change starts at the first page
+    await click(byText($('who'), 'Critic 1')); assert.strictEqual(ids().length, 30);   // back on; a filter change starts at the first page
     $('orch-notes').checked = false;
     $('orch-notes').fire('change');
     await settle();
@@ -1093,7 +1114,7 @@ global.SC = {
   async commandRetriesWithSameId({assert, $, click, posts, setReply}) {
     let n = 0;
     setReply(() => { if (n++ === 0) throw new Error('network'); return {ok: true, shown: 'Done.', choices: [], data: {}}; });
-    await click($('addworker')); await click(byText($('dlg-a'), 'Add workers')); await new Promise(r => setTimeout(r, 30));
+    await click($('addworker')); await click(byText($('dlg-a'), 'Add agents')); await new Promise(r => setTimeout(r, 30));
     assert.ok(posts.length >= 2 && posts[0].id === posts[1].id, 'same id again');
   },
 };
@@ -1245,6 +1266,9 @@ class TestSmoke(unittest.TestCase):
 
     def test_UI_3_close_with_a_job_asks_and_sends_again(self):
         self.run_scenario("jobChoice")
+
+    def test_private_talk_and_autosize(self):
+        self.run_scenario("privateTalk")
 
     def test_UI_3_talk_and_discuss(self):
         self.run_scenario("talk")

@@ -32,9 +32,10 @@
      <div id="progress"></div>
     </section>
     <aside class="card team-card" aria-labelledby="team-h">
-     <div class="section-head"><h2 id="team-h">Team</h2><span class="grow"></span><button class="link" type="button" id="teamcards" aria-controls="team">Expand all</button><button class="link" type="button" id="addworker">Add worker</button>
+     <div class="section-head"><h2 id="team-h">Team</h2><span class="grow"></span><button class="link" type="button" id="teamcards" aria-controls="team">Expand all</button><button class="link" type="button" id="addworker">Add agent</button>
       <button class="icon fold" type="button" id="teamfold" aria-controls="team" aria-expanded="true">›</button></div>
      <div id="team" class="team"></div>
+     <button type="button" class="link" id="trash">Trash</button>
     </aside>
     <section class="card timeline" aria-labelledby="msgs-h">
      <div class="section-head message-head"><h2 id="msgs-h" tabindex="-1">Messages</h2><span id="message-count" class="small mute"></span></div>
@@ -64,12 +65,15 @@
 <div id="talk" hidden>
  <div class="win" role="dialog" aria-modal="true" aria-labelledby="talk-h">
   <div class="talk-top"><h2 id="talk-h">Talk to</h2><select id="talkwho" class="sm" aria-label="Who to talk to"></select>
-   <span class="grow"></span><span id="talkacts" class="acts"></span><button type="button" class="sm" id="talkclose" aria-label="Close">Close</button></div>
+   <button type="button" class="sm" id="sidechat" aria-pressed="false">Side chat</button><span class="grow"></span><span id="talkacts" class="acts"></span><button type="button" class="sm" id="talkclose" aria-label="Close">Close</button></div>
   <div id="talkinfo"></div>
   <div id="talklog" tabindex="0" aria-live="polite"></div>
-  <div class="row talk-compose"><textarea id="talkin" rows="2" placeholder="Write here. Enter sends, Shift+Enter adds a line." aria-label="Your message"></textarea>
-   <span id="talkresize" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="talkin" aria-label="Resize message box" aria-valuenow="0" title="Drag up to enlarge, or use the arrow keys"></span></div>
-  <div class="row talk-send-row"><small id="talkstatus" role="status"></small><button type="button" class="pri" id="talksend">Send</button></div>
+  <small id="talkstatus" role="status"></small>
+  <div class="talk-compose">
+   <textarea id="talkin" rows="1" placeholder="Write here. Enter sends, Shift+Enter adds a line." aria-label="Your message"></textarea>
+   <button type="button" class="pri" id="talksend" aria-label="Send" title="Send"><span aria-hidden="true">↑</span></button>
+   <span id="talkresize" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="talkin" aria-label="Resize message box" aria-valuenow="0" title="Drag up to enlarge, or use the arrow keys"></span>
+  </div>
  </div>
 </div>
 

@@ -326,7 +326,7 @@ Nothing here is implemented yet.
 
 | Reminder | To | When |
 |---|---|---|
-| Team status | manager | Link the run’s `status.md` once on discussion entry. Discussion follow-ups carry no reminder block, even when status changes. On routine manager messages outside discussion, make one 20% draw for a single line with the status link, the brevity rule, and a cue to keep worker and critic messages focused on the next action. Show all pairs on Apply and the reporting pair on a worker or critic handoff. |
+| Team status | manager | Link the run’s `status.md` once on discussion entry. Discussion follow-ups carry no reminder block, even when status changes. On routine manager messages outside discussion, make one 10% draw for a single line with the status link, the brevity rule, and a cue to keep worker and critic messages focused on the next action. Show all pairs on Apply and the reporting pair on a worker or critic handoff. |
 | Use the golden board's related rules | manager | on first use or change |
 | Open gates | manager | when the set of pending gates changes outside discussion |
 | Ask in plain text and end the turn | worker | random, low |

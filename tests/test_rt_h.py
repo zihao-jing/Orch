@@ -31,7 +31,7 @@ VALUES = {
     "chars": 9000, "limit": 8000, "words": ["boss"], "gates": ["question (A or B?)"], "rules": ["Be brief."],
     "milestones": ["1. Data"], "score": 4.5, "pass_score": 4.8, "rounds": 5000, "choices": ["opus", "gpt"], "choice": "opus",
     "new_session": True, "files": ["a.yaml"], "milestone_change": False, "approved_plan": False, "full": "",
-    "critic": "critic", "pair": {},
+    "critic": "critic", "pair": {}, "message_id": "x1",
 }
 TO_WORKER = ("job_wakeup", "job_lost", "retry_continue", "restart_continue", "message_again", "session_return",
              "session_fresh", "handover_write", "handover_instruction")
@@ -94,7 +94,7 @@ class TestTexts(unittest.TestCase):
     def test_PRM_1_each_text_uses_the_values_that_carry_content(self):
         free = {"agent", "attempts", "state_file", "turns_dir", "latest", "since", "available", "milestone",
                 "decide_again", "unsent", "request", "open_report", "idle_since", "new_session", "jobs", "workers",
-                "last_title", "score", "approved_plan", "pair"}  # pair: in test_apply_lists_every_pair
+                "last_title", "score", "approved_plan", "pair", "message_id"}  # pair: in test_apply_lists_every_pair
         for key in TextKey:
             if key in (TextKey.COMMAND_REFUSED, TextKey.HANDOVER_WRITE):
                 continue
@@ -146,7 +146,7 @@ class TestTexts(unittest.TestCase):
                                        "`/run/rounds/r001/t02-worker-1.output.md`):\n\nStart of it."), out)
         m = message("x2", "manager", "critic", "Verdict: PASS", key=TextKey.CRITIC_REPORT,
                     values={"critic": "critic", "full": ""})
-        self.assertTrue(texts.render(snapshot(), m).text.startswith("Review from critic:\n\nVerdict: PASS"))
+        self.assertTrue(texts.render(snapshot(), m).text.startswith("Review from critic-1:\n\nVerdict: PASS"))
     def test_REC_10_monitor_report_gives_the_status_once(self):
         out = texts._compose(texts._Text(snapshot(), C.TextRef(TextKey.MONITOR_REPORT, {
             "worker": "worker-1", "health": "off_track", "minutes": 9}), "critic", "off-track\nIt edits the docs."))
@@ -273,7 +273,7 @@ class TestPrompts(unittest.TestCase):
         out = texts.render(snap, message("x1", "manager", key=TextKey.DISCUSSION_APPLY,
                                          values={"request": ""})).text
         self.assertIn("worker-1: ", out)
-        self.assertIn("| critic: idle", out)
+        self.assertIn("| critic-1: idle", out)
         p = texts.system_prompt(snap, "manager")
         self.assertIn('<message to="worker-1">', p)
     def test_PRM_7_research_rules_are_an_asset_and_in_no_prompt(self):
@@ -330,6 +330,17 @@ class TestReview(unittest.TestCase):
 
 
 class TestReminders(unittest.TestCase):
+    def test_status_board_explains_outstanding_reports(self):
+        for sender in ("worker-1", "critic"):
+            report = message("x123", "manager", sender, "Both pages passed.\n\nMore details.", turn=f"r057-t05-{sender}")
+            snap = snapshot(agent(sender, open_report=report.id), report)
+            status = reminders.team_status(snap)
+            self.assertIn("No direct reply from the manager since this report. Report excerpt: Both pages passed.", status)
+            self.assertIn(f"[Full report](<rounds/r057/t05-{sender}.output.md>)", status)
+            self.assertNotIn("x123", status)
+            del snap.messages[report.id]
+            self.assertIn("No direct reply from the manager since this report.", reminders.team_status(snap))
+
     def test_apply_lists_every_pair(self):
         snap = seen_all(snapshot(
             agent("worker-1", idle_since=T0 - 720, open_report="x9", assignment=C.Assignment("m", "Check the labels.")),
@@ -340,7 +351,7 @@ class TestReminders(unittest.TestCase):
             "<system-reminder>",
             "2 workers: worker-1, worker-2.",
             "worker-1: idle for 12 min; assigned: Check the labels; you have not written to it since its last report"
-            " | critic: idle",
+            " | critic-1: idle",
             "worker-2: waiting for a job (`train.py`); nothing assigned yet",
             "</system-reminder>"]))
 
@@ -480,7 +491,7 @@ class TestReminders(unittest.TestCase):
                 reminder = texts.reminder(snap, role, refs)
                 self.assertEqual("timeout -k 5s 30s rg" in reminder, role == "worker-1")
 
-    def test_manager_routine_messages_get_one_status_line_one_time_in_five(self):
+    def test_manager_routine_messages_get_one_status_line_one_time_in_ten(self):
         snap = seen_all(snapshot(BOARD))
         refs, _ = reminders.lines(snap, message("sample", "manager"), Fixed(True))
         line = f"Team status: `{reminders.status_path(snap)}`. {reminders.writing_rules(Role.MANAGER)[0]}"
@@ -492,7 +503,7 @@ class TestReminders(unittest.TestCase):
             refs, _ = reminders.lines(snap, message(f"x{i}", "manager"), random.Random(f"x{i}"))
             self.assertIn([r.key for r in refs], ([], [TextKey.REM_TEAM_STATUS]))
             selected += bool(refs)
-        self.assertAlmostEqual(selected / 2000, 0.20, delta=0.025)
+        self.assertAlmostEqual(selected / 2000, 0.10, delta=0.025)
 
     def test_PRM_4_random_picks_come_from_the_given_source_and_repeat_on_replay(self):
         snap = snapshot(BOARD, workers=2)

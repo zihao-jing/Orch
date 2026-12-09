@@ -7,6 +7,7 @@ next reminder (WRK-6).
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -14,7 +15,7 @@ from .contracts import (
     Action, Agent, AddWorker, CommandReply, Drop, DropReason, Event, JobsChoice, Lifecycle, MessageStatus,
     ORCH, Refusal, Role, SaveChoice, Send,
     SetLifecycle, Snapshot, StopJob, TextKey, TextRef, USER, WorkerAdd, WorkerClose, WorkerDelete,
-    WorkerReopen)
+    WorkerReopen, WorkerRestore, Message, new_id)
 
 NAME = "workers"
 _ASK = {WorkerClose: TextKey.ASK_JOBS_CLOSE, WorkerDelete: TextKey.ASK_JOBS_DELETE}
@@ -26,7 +27,7 @@ def decide(snap: Snapshot, event: Event, prior: Sequence[Action] = (),
         return _add(snap, event, models)
     if isinstance(event, (WorkerClose, WorkerDelete)):
         return _end(snap, event)
-    if isinstance(event, WorkerReopen):
+    if isinstance(event, (WorkerReopen, WorkerRestore)):
         return _reopen(snap, event)
     # WRK-4: nothing another module sends now may reach a worker (or its critic) that is not open
     return [Drop(a.message.id, DropReason.WORKER_CLOSED) for a in prior
@@ -66,13 +67,13 @@ def _refuse(cmd: Any, why: Refusal) -> List[Action]:
 
 def _worker(snap: Snapshot, cmd: Any) -> Optional[Agent]:
     a = snap.agents.get(cmd.agent)
-    return a if a is not None and a.role == Role.WORKER else None
+    return a if a is not None and a.role in (Role.WORKER, Role.FIXER) else None
 
 
-def _next_id(snap: Snapshot) -> str:
+def _next_id(snap: Snapshot, role: Role = Role.WORKER) -> str:
     """Ids are never reused: one more than the highest ever, deleted workers included."""
-    nums = [int(m.group(1)) for a in snap.agents if (m := re.fullmatch(r"worker-(\d+)", a))]
-    return f"worker-{max(nums, default=0) + 1}"
+    nums = [int(m.group(1)) for a in snap.agents if (m := re.fullmatch(rf"{role}-(\d+)", a))]
+    return f"{role}-{max(nums, default=0) + 1}"
 
 
 def _add(snap: Snapshot, cmd: WorkerAdd, models: Optional[Dict[str, Any]] = None) -> List[Action]:
@@ -80,7 +81,9 @@ def _add(snap: Snapshot, cmd: WorkerAdd, models: Optional[Dict[str, Any]] = None
     like = snap.agents.get(cmd.like) if cmd.like else next(iter(snap.by_role(Role.WORKER)), None)
     if like is None or like.role != Role.WORKER:
         return _refuse(cmd, Refusal.UNKNOWN)
-    wid = cmd.agent or _next_id(snap)
+    if cmd.role not in (Role.WORKER, Role.FIXER):
+        return _refuse(cmd, Refusal.WRONG_ROLE)
+    wid = cmd.agent or _next_id(snap, cmd.role)
     reserved = {USER, ORCH} | {a.id for a in snap.agents.values() if a.role != Role.WORKER}
     if not re.fullmatch(r"[a-z0-9-]+", wid) or wid in reserved:
         return _refuse(cmd, Refusal.NOT_POSSIBLE)
@@ -93,13 +96,13 @@ def _add(snap: Snapshot, cmd: WorkerAdd, models: Optional[Dict[str, Any]] = None
         if picked is None:
             return _refuse(cmd, Refusal.UNKNOWN)
         choices = [picked] + choices[1:]   # its own main model; the backups of `like` stay
-    agent = Agent(wid, Role.WORKER, wid, like.cwd, like.fresh_session, Lifecycle.OPEN, choice=choices[0],
-                  choices=list(choices))
+    agent = Agent(wid, cmd.role, wid, like.cwd, like.fresh_session if cmd.role == Role.WORKER else "never", Lifecycle.OPEN, choice=choices[0],
+                  choices=list(choices), team_order=max(map(snap.team_position, snap.by_role(Role.WORKER)), default=0) + 1)
     acts: List[Action] = [AddWorker(agent, like.id)]
     if picked is not None:
         acts.append(SaveChoice(wid, picked))   # its agent.yaml names the chosen model
     base = snap.critic_of(like.id) or next(iter(snap.by_role(Role.CRITIC)), None)
-    critic = critic_for(snap, agent, base)
+    critic = critic_for(snap, agent, base) if cmd.role == Role.WORKER else None
     if critic is not None and critic.id not in snap.agents:  # its own reviewer (docs/pairs.md)
         acts.append(AddWorker(critic, base.id))
     return acts + [CommandReply(cmd.id, data={"agent": wid})]
@@ -146,6 +149,14 @@ def _end(snap: Snapshot, cmd: Any) -> List[Action]:
     # WRK-4: what is still on its way to it is recorded, never sent; late results of it are not routed
     acts += [Drop(m.id, DropReason.WORKER_CLOSED) for m in snap.messages.values()
              if m.recipient in pair and (m.open or m.status == MessageStatus.WAITING) and m.drop is None]
+    if target == Lifecycle.DELETED and snap.manager:
+        after = replace(snap, agents={**snap.agents, a.id: replace(a, lifecycle=target)})
+        before, names = snap.team_names(), after.team_names()
+        changes = [f"{old} → {names[k]}" for k, old in before.items() if k in names and names[k] != old]
+        if changes:
+            acts.append(Send(Message(new_id(NAME, cmd), ORCH, snap.manager.id,
+                                     "Team renumbered. " + ", ".join(changes) + ". Use these new names.",
+                                     needs_answer=False, when_idle=True)))
     acts.append(CommandReply(cmd.id))
     return acts
 
@@ -155,13 +166,16 @@ def _reopen(snap: Snapshot, cmd: WorkerReopen) -> List[Action]:
     a = _worker(snap, cmd)
     if a is None:
         return _refuse(cmd, Refusal.UNKNOWN)
-    if a.lifecycle == Lifecycle.DELETED:
+    restoring = isinstance(cmd, WorkerRestore)
+    if restoring and a.lifecycle != Lifecycle.DELETED:
+        return _refuse(cmd, Refusal.NOT_POSSIBLE)
+    if a.lifecycle == Lifecycle.DELETED and not restoring:
         return _refuse(cmd, Refusal.DELETED)
     if a.is_open:
         return _refuse(cmd, Refusal.ALREADY)
     critic = snap.critic_of(a.id)
-    again = [SetLifecycle(critic.id, Lifecycle.OPEN)] if critic is not None and critic.lifecycle == Lifecycle.CLOSED else []
-    return [SetLifecycle(a.id, Lifecycle.OPEN)] + again + [CommandReply(cmd.id)]
+    again = [SetLifecycle(critic.id, Lifecycle.OPEN, restore=restoring)] if critic is not None and critic.lifecycle == a.lifecycle else []
+    return [SetLifecycle(a.id, Lifecycle.OPEN, restore=restoring)] + again + [CommandReply(cmd.id)]
 
 
 class _Module:

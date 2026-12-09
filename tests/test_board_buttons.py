@@ -1,4 +1,8 @@
+import json
 import unittest
+from urllib.parse import urlparse
+
+from test_rt_k import state_fixture
 from pathlib import Path
 
 try:
@@ -20,64 +24,101 @@ class TestBoardButtons(unittest.TestCase):
             raise
         self.addCleanup(browser.close)
         self.page = browser.new_page()
-        html = (Path(__file__).resolve().parents[1] / 'orch/board.html').read_text()
-        self.page.route('http://board.test/', lambda route: route.fulfill(
-            content_type='text/html', body=html.replace('__MONITORS__', '["example"]')))
-        self.page.add_init_script('''
-          window.snapshot = {monitor:'example', run_id:'1', status:'running', managed:{},
-            discussion:true, discussion_supported:true, night:false};
+        assets = Path(__file__).resolve().parents[1] / "orch/runtime/page"
+        def asset(route):
+            name = urlparse(route.request.url).path.lstrip("/") or "index.html"
+            route.fulfill(path=assets / name)
+        self.page.route("http://board.test/**", asset)
+        state, _ = state_fixture()
+        self.page.add_init_script("window.snapshot = " + json.dumps(state) + ";")
+        self.page.add_init_script("""
           window.requests = [];
           window.EventSource = class extends EventTarget { constructor(){ super(); window.events = this; } close(){} };
           window.fetch = async (url, options) => {
             if (options?.method === 'POST') {
               requests.push(JSON.parse(options.body));
-              return new Promise(resolve => window.reply = (status = 200) => resolve(
-                new Response(JSON.stringify(status === 200 ? {ok:true} : {error:'Rejected'}), {status})));
+              return new Promise(resolve => window.reply = (body, status = 200) => resolve(
+                new Response(JSON.stringify(body), {status})));
             }
-            return new Response(JSON.stringify(url.startsWith('api/state') ? snapshot : {}));
+            const body = url.startsWith('api/state') ? snapshot : {messages: [], items: [], text: ''};
+            return new Response(JSON.stringify(body));
           };
-        ''')
+        """)
         self.page.goto('http://board.test/')
-        expect(self.page.locator('#title')).to_have_text('example')
+        expect(self.page.locator('#title')).to_have_text('demo')
 
-    def snapshot(self, changes):
-        self.page.evaluate("changes => {Object.assign(snapshot, changes); events.dispatchEvent(new Event('state'));}", changes)
-
-    def test_night_waits_for_state_not_just_post(self):
-        night = self.page.locator('#night')
+    def test_night_waits_for_confirmation(self):
+        night = self.page.locator('#nightbtn')
         night.click()
-        self.page.locator('#ask-ok').click()
-        expect(night).to_have_attribute('aria-busy', 'true')
-        self.page.evaluate('reply()')
-        self.snapshot({'monitor': 'still off'})
-        expect(self.page.locator('#title')).to_have_text('still off')
         expect(night).to_be_disabled()
-        self.snapshot({'night_pending': True})
-        expect(night).to_have_text('Turning night mode on…')
-        self.snapshot({'night_pending': None, 'night': True})
-        expect(night).to_have_text('🌙 Night: on')
-        expect(night).not_to_have_attribute('aria-busy', 'true')
+        expect(night).to_have_attribute('aria-pressed', 'false')
+        self.page.evaluate("reply({ok:true, confirmed:{run:snapshot.run.id, at:snapshot.now+1, night:true}})")
+        expect(night).to_have_attribute('aria-pressed', 'true')
+        expect(night).to_be_enabled()
 
-    def test_apply_locks_both_entry_points_and_recovers_from_error(self):
-        apply = self.page.locator('#applydiscussion')
-        self.snapshot({'managed': {'discussion_saved': True}})
-        panel_apply = self.page.locator('[data-applydiscussion]')
-        panel_apply.click()
-        expect(apply).to_have_attribute('aria-busy', 'true')
-        self.snapshot({'managed': {'discussion_saved': True, 'discussion_error': 'Changed gate'}})
-        expect(self.page.locator('#needs')).to_contain_text('Changed gate')
-        expect(panel_apply).to_be_disabled()
-        self.page.locator('#discuss').evaluate('button => button.click()')
-        apply.evaluate('button => button.click()')
-        self.assertEqual(len(self.page.evaluate('requests')), 1)
-        self.page.evaluate('reply(409)')
+    def test_apply_locks_discussion_actions_and_recovers_from_error(self):
+        self.page.locator("#talkbtn").click()
+        self.page.locator("#talkwho").select_option("critic")
+        apply = self.page.get_by_role("button", name="Apply discussion")
+        end = self.page.get_by_role("button", name="End without applying")
+        apply.click()
+        self.page.get_by_role("button", name="Apply", exact=True).click()
+        expect(self.page.get_by_role("button", name="Applying…")).to_be_disabled()
+        expect(end).to_be_disabled()
+        self.assertEqual(len(self.page.evaluate("requests")), 1)
+        self.page.evaluate("reply({ok:false, shown:'Changed discussion'},409)")
         expect(apply).to_be_enabled()
-        expect(panel_apply).to_be_enabled()
-        expect(apply).not_to_have_attribute('aria-busy', 'true')
-        apply.evaluate('button => button.click()')
-        self.page.evaluate('reply()')
-        self.snapshot({'discussion': False, 'discussion_applying': True, 'managed': {}})
-        expect(apply).to_have_text('Processing discussion…')
-        expect(apply).to_have_attribute('aria-busy', 'true')
-        self.snapshot({'discussion_applying': False})
-        expect(apply).to_be_hidden()
+        expect(end).to_be_enabled()
+
+    def test_talk_fills_window_with_send_inside_composer(self):
+        self.page.locator("#talkbtn").click()
+        box = self.page.locator("#talkin")
+        dialog = self.page.get_by_role("dialog")
+        send = dialog.get_by_role("button", name="Send", exact=True)
+        for width, viewport_height in [(1440, 1080), (390, 844)]:
+            self.page.set_viewport_size({"width": width, "height": viewport_height})
+            box.fill("two lines\nof text")
+            window = dialog.bounding_box()
+            self.assertEqual((window["y"], window["height"]), (0, viewport_height))
+            composer = self.page.locator(".talk-compose").bounding_box()
+            button = send.bounding_box()
+            self.assertEqual(button["width"], button["height"])
+            for axis, size in [("x", "width"), ("y", "height")]:
+                gap = composer[axis] + composer[size] - button[axis] - button[size]
+                self.assertTrue(0 < gap < 10)
+            textarea = box.bounding_box()
+            self.assertLessEqual(textarea["x"] + textarea["width"], button["x"])
+        send.click()
+        expect(send).to_be_disabled()
+        self.assertEqual(self.page.evaluate("requests.at(-1).text"), "two lines\nof text")
+        self.page.evaluate("reply({ok:true})")
+        expect(box).to_have_value("")
+
+    def test_talk_grows_on_wrap_shrinks_and_caps_height(self):
+        self.page.locator("#talkbtn").click()
+        box = self.page.locator("#talkin")
+        height = lambda: box.bounding_box()["height"]
+        small = height()
+        box.fill("Wrapped words " * 50)
+        self.assertGreater(height(), small)
+        box.fill("many lines\n" * 200)
+        self.assertLessEqual(height(), self.page.viewport_size["height"] * 0.48 + 1)
+        box.fill("x")
+        self.assertEqual(height(), small)
+
+    def test_hide_finished_tasks_and_restore_from_trash(self):
+        board = self.page.locator(".ck-list")
+        toggle = board.get_by_label("Hide finished tasks")
+        toggle.check()
+        self.assertFalse(board.evaluate("el => el.open"))
+        board.get_by_role("heading", name="Task board").click()
+        expect(board.get_by_text("write", exact=True)).to_be_visible()
+        expect(board.get_by_text("read", exact=True)).to_have_count(0)
+        toggle.uncheck()
+        expect(board.get_by_text("read", exact=True)).to_be_visible()
+        self.page.evaluate("""snapshot.agents['worker-2'].lifecycle = 'deleted';
+                              events.dispatchEvent(new MessageEvent('state', {data:'{}'}))""")
+        self.page.locator("#trash").click()
+        self.page.get_by_role("button", name="Restore").click()
+        self.assertEqual(self.page.evaluate("requests.at(-1).type"), "WorkerRestore")
+        self.assertEqual(self.page.evaluate("requests.at(-1).agent"), "worker-2")

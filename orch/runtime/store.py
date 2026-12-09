@@ -43,7 +43,7 @@ from .contracts import (
     MessageStatus, Milestone, ModelChange, ModelReported, OpenGate, OpenTerminal, ProcessExited, ProcRef,
     QueueModel, Received, RecordDecision, RouteChanged, SwitchSessionChecked, CompactWorkerSession, RefreshSession, Reject, Release, ReleaseAgent, Reply, ReportJob, Resend, ResetSilence,
     RestartSession, Retry, Role, SaveChoice, Send, SendFailed, SessionChange, SessionChanged, SessionRef,
-    SetDiscussion, SetFinished, SetLifecycle, SetMilestones, SetWatch, Lifecycle, SmokeTest, Snapshot,
+    AssignmentSummary, FixerSchedule, SetDiscussion, SetFinished, SetLifecycle, SetMilestones, SetWatch, Lifecycle, SmokeTest, Snapshot,
     StartAgents, StartSwitch, StopAgents, StopJob, SwitchReason, SwitchStep, Tell, Text, TextKey, Tick, ToolEnd,
     ToolStart, Trigger, Turn, TurnEnded, TurnStarted, TurnStatus, WakeWorker, from_dict, redact, to_dict)
 
@@ -294,6 +294,8 @@ class _Change:
             self.st.kept[last.id] = last  # pruned if nobody needs it
         self.st.turn_no += 1
         t = Turn(f"r{self.st.round:03d}-t{self.st.turn_no:02d}-{a.id}", a.id, started=at)
+        if a.role == Role.MANAGER:
+            t.team_names = self.s.team_names()
         mine = [m for m in self.s.messages.values() if m.recipient == a.id and m.status == MessageStatus.DELIVERED]
         first = list(ids) or [m.id for m in mine if not m.taken_at]
         for i in first + [m.id for m in mine if m.taken_at and not m.reply_turn]:
@@ -535,6 +537,8 @@ class _Change:
         self._store_new(new)
 
     def _store_new(self, m: Message) -> None:
+        names = self.s.team_names()
+        m.team_names = {aid: names[aid] for aid in (m.sender, m.recipient) if aid in names}
         self.st.seq += 1
         m.seq = self.st.seq
         self.s.messages[m.id] = m
@@ -717,8 +721,15 @@ class _Change:
 
     def _do_SetLifecycle(self, a: SetLifecycle) -> None:
         g = self.agent(a.agent)
-        if g is None or g.lifecycle == Lifecycle.DELETED:
+        if g is None or (g.lifecycle == Lifecycle.DELETED and not a.restore):
             return
+        if a.restore and g.role == Role.WORKER:
+            g.team_order = max(map(self.s.team_position, self.s.by_role(Role.WORKER)), default=0) + 1
+        manager = self.s.manager
+        if manager and a.lifecycle == Lifecycle.DELETED:
+            turn = self.open_turn(manager.id)
+            if turn and turn.team_names is None:  # a turn started before the controller upgrade
+                turn.team_names = self.s.team_names()
         g.lifecycle = a.lifecycle
         if not g.is_open:
             g.queued_model = None
@@ -750,6 +761,16 @@ class _Change:
 
     def _do_ResetSilence(self, a: ResetSilence) -> None:
         self.s.silence.tries = 0
+
+    def _do_FixerSchedule(self, action: FixerSchedule) -> None:
+        a = self.agent(action.agent)
+        if a and a.role == Role.FIXER:
+            a.check_minutes, a.next_check = action.minutes, action.due
+
+    def _do_AssignmentSummary(self, action: AssignmentSummary) -> None:
+        a = self.agent(action.agent)
+        if a and a.assignment and a.assignment.message_id == action.message_id:
+            a.assignment = replace(a.assignment, summary_requested=True, line=action.line or a.assignment.line)
 
     def _do_SetWatch(self, a: SetWatch) -> None:
         self.s.watch[a.watch.worker] = a.watch

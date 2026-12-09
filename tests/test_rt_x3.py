@@ -211,6 +211,16 @@ class Base(unittest.TestCase):
 
 
 class TestStart(Base):
+    def test_fork_uses_the_child_on_both_api_versions(self):
+        ad = self.adapter()
+        spec = replace(self.spec, fork_from="parent")
+        for legacy, prefix in [(False, "/api"), (True, "")]:
+            ad.legacy = legacy
+            result = {"id": "child"} if legacy else {"data": {"id": "child"}}
+            with patch.object(ad, "_call", return_value=(200, result)) as rpc:
+                self.assertEqual(ad._create(spec, None), "child")
+            rpc.assert_called_once_with("POST", prefix + "/session/parent/fork", {})
+
     def test_new_session_in_own_folder_with_model_and_deny_rules(self):
         """One server per agent on its own port and password; JOB-1 deny rules; SessionChanged NEW with start uid."""
         a, proc = self.started()

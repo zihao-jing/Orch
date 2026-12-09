@@ -585,6 +585,22 @@ class TestProcess(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"no {kind.__name__} in {kinds(got)}")
 
+    def test_private_sessions_fork_once_or_use_the_saved_context(self):
+        spec = replace(self.spec(), fork_from=SID)
+        for cls in (X.ClaudeAdapter, X.QoderAdapter, X.QwenAdapter):
+            ad = cls(FakeClock())
+            opening = ad._args(spec, "child", False, False)
+            if cls == X.QwenAdapter:
+                self.assertNotIn("--resume", opening)
+                self.assertIn(spec.system_prompt, opening)
+            else:
+                self.assertEqual(opening[opening.index("--resume") + 1], SID)
+                self.assertIn("--fork-session", opening)
+            self.assertEqual(opening[opening.index("--session-id") + 1], "child")
+            reopened = ad._args(spec, "child", True, False)
+            self.assertNotIn("--fork-session", reopened)
+            self.assertEqual(reopened[reopened.index("--resume") + 1], "child")
+
     def test_JOB_1_the_command_has_the_settings_the_design_asks_for(self):
         """3.2: both timeout variables raised, deny rules for nohup, setsid and &, no permission-bypassing flag."""
         self.scenario()

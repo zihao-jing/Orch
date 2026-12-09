@@ -33,6 +33,7 @@
   }
   function agentName(agents, id) {
     const a = agents && agents[id];
+    if (a?.team_name) return plainName(a.team_name);
     const d = a && a.display;
     if (d && d !== id && d.toLowerCase() !== "the " + String(id).toLowerCase() && d.toLowerCase() !== "the " + String((a && a.role) || "").toLowerCase()) {
       return d;
@@ -336,8 +337,15 @@
     for (const m of line.matchAll(inlineTokens)) {
       if (m.index > i) out.push({ t: "text", s: line.slice(i, m.index) });
       const tok = m[0];
-      out.push(m[1] ? { t: "code", s: tok.slice(1, -1) } : m[2] ? { t: "b", s: tok.slice(2, -2) }
-        : m[3] ? { t: "i", s: tok.slice(1, -1) } : m[7] ? { t: "path", s: m[7] } : { t: "a", s: m[5], href: m[6] });
+      if (m[1]) out.push({ t: "code", s: tok.slice(1, -1) });
+      else if (m[2]) out.push({ t: "b", children: spans(tok.slice(2, -2)) });
+      else if (m[3]) out.push({ t: "i", children: spans(tok.slice(1, -1)) });
+      else {
+        const boldLabel = /^\[\*\*[^*]+\*\*\]/.test(tok);
+        const link = m[7] ? { t: "path", s: m[7] }
+          : { t: "a", s: boldLabel ? m[5].slice(2, -2) : m[5], href: m[6] };
+        out.push(boldLabel ? { t: "b", children: [link] } : link);
+      }
       i = m.index + tok.length;
     }
     if (i < line.length) out.push({ t: "text", s: line.slice(i) });

@@ -633,7 +633,7 @@ def _build_agent(raw: Dict[str, Any], defaults: Dict[str, Any], base: Path, mon_
 
 ROLE_ALIASES = {"critic": "verifier", "reviewer": "verifier", "writer": "worker"}
 DEFAULT_PROMPT = {"manager": "manager.md", "verifier": "critic.md", "worker": "worker.md", "auditor": "auditor.md",
-                  "monitor": "monitor.md"}
+                  "monitor": "monitor.md", "fixer": "fixer.md"}
 # workflow settings an agent.yaml may carry (usually: the manager's goal and approvals, the critic's checklist
 # and rounds, the worker's snapshot). Two agents setting the same one differently is an error.
 MONITOR_KEYS = ("goal", "goal_file", "max_rounds", "output_dir", "workspace", "runtime")
@@ -664,7 +664,7 @@ class _WorkerExistsError(ConfigError, FileExistsError, ValueError):
     pass
 
 
-def add_worker(project: Any, like: str, worker: str) -> None:
+def add_worker(project: Any, like: str, worker: str, *, role: str = "") -> None:
     """Copy agents/<like>/agent.yaml to agents/<worker>/agent.yaml (name changed, nothing else),
     creating the folder; refuse if the worker exists."""
     from .runtime import models as rt_models
@@ -695,6 +695,9 @@ def add_worker(project: Any, like: str, worker: str) -> None:
     if not src.is_file():
         raise ConfigError(f"worker {like!r} not found: {src}")
     text = src.read_text(encoding="utf-8")
+    if role:
+        text = rt_models._set(text, "role", role)
+        text = rt_models._set(text, "fresh_session", "never")
     if rt_models._find(text, ["name"]) is not None:
         text = rt_models._set(text, "name", wname)
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -1042,7 +1045,7 @@ def validate(cfg: Config, check_paths: bool = False) -> List[str]:
             if m.max_rounds <= c.milestone_rounds:
                 warnings.append(f"{where}: max_rounds ({m.max_rounds}) counts rounds over all milestones; at or below "
                                 f"milestone_rounds ({c.milestone_rounds}) the run can stop in the middle of a milestone")
-            others = [a.name for a in m.agents if a.role not in ("worker", "verifier", "manager", "auditor", "monitor")]
+            others = [a.name for a in m.agents if a.role not in ("worker", "verifier", "manager", "auditor", "monitor", "fixer")]
             if others:
                 warnings.append(f"{where}: managed mode ignores agents with custom roles: {', '.join(others)}")
             if len(m.by_role("auditor")) > 1:

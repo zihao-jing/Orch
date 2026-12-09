@@ -243,7 +243,10 @@ class ClaudeAdapter(BaseAdapter):
         if not terminal:
             cmd += ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--replay-user-messages"]
-        cmd += ["--resume" if resume else "--session-id", sid]
+        if spec.fork_from and not resume:
+            cmd += ["--resume", spec.fork_from, "--fork-session", "--session-id", sid]
+        else:
+            cmd += ["--resume" if resume else "--session-id", sid]
         if spec.choice.model:
             cmd += ["--model", spec.choice.model]
         if spec.choice.effort:
@@ -907,7 +910,10 @@ class QoderAdapter(ClaudeAdapter):
         cmd = [str(o.get("executable") or self.exe)]
         if not terminal:
             cmd += ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--replay-user-messages"]
-        cmd += ["--resume" if resume else "--session-id", sid]
+        if spec.fork_from and not resume:
+            cmd += ["--resume", spec.fork_from, "--fork-session", "--session-id", sid]
+        else:
+            cmd += ["--resume" if resume else "--session-id", sid]
         cmd += ["--model", spec.choice.model or self.default_model]
         if spec.choice.effort:
             cmd += ["--reasoning-effort", spec.choice.effort]
