@@ -30,10 +30,11 @@ from urllib.parse import parse_qs, urlparse
 
 from ..boards import digest as text_digest
 from ..recorder import read_json
-from .contracts import (CONTRACT_VERSION, AgentStatus, Agent, CriticTell, Lifecycle, Message, MessageStatus, Role, RunInfo,
+from .contracts import (CONTRACT_VERSION, AgentStatus, Agent, CriticTell, Lifecycle, Message, MessageStatus, Role, RunInfo, SideChat,
                         Snapshot, TextRef, UserCommand, from_dict, public_state, redact, reply_json, to_dict)
 from .golden import read_board
 from .milestones import read_checklist
+from .store import command_reply_path
 
 PAGE_DIR = Path(__file__).with_name("page")
 MAX_BODY = 1 << 20  # a command may carry a whole golden board or notes file
@@ -265,22 +266,31 @@ class Board:
         return 200, reply
 
     # -- messages
-    def side_chat(self, agent: str, limit: str = "") -> Tuple[int, Dict[str, Any]]:
+    def side_chat(self, agent: str, limit: str = "", opening: str = "") -> Tuple[int, Dict[str, Any]]:
         if Path(agent).name != agent or agent not in self.dashboard_state().get("agents", {}):
             return 404, {"error": "Unknown agent"}
         directory = self.run_dir / "side-chats" / agent
+        empty = {"messages": [], "status": "", "more": False}
+        receipt = read_json(command_reply_path(self.run_dir, opening)) if opening else None
+        if opening and receipt is None:  # A standalone viewer queued the open on disk.
+            return 200, {**empty, "status": "Opening…"}
         if not (directory / "state.json").is_file():
-            return 200, {"messages": [], "status": "", "more": False}
+            return 200, {**empty, "closed": True}
         with self._lock:
             if agent not in self._side_views:
                 self._side_views[agent] = Viewer(directory)
             view = self._side_views[agent]
-        a = view.snapshot().agents[agent]
+        snap = view.snapshot()
+        a = snap.agents.get(agent)
+        if not a or opening and snap.run.id != receipt.get("branch"):
+            return 200, {**empty, "closed": True}
         try:
             count = max(1, int(limit or MESSAGE_PAGE))
         except ValueError:
             count = MESSAGE_PAGE
         messages, more = view.messages(limit=count)
+        if view.snapshot().run.id != snap.run.id:
+            return 200, {**empty, "closed": True}
         rows = [{"sender": m.sender, "body": m.body, "id": m.id} for m in messages if m.body]
         return 200, {"messages": rows, "more": more, "status": a.failed_why or str(a.status)}
 
@@ -570,7 +580,8 @@ class Viewer:
         from .store import Store
         f = self.run_dir / "state.json"
         try:
-            key = (f.stat().st_mtime_ns, f.stat().st_size)
+            st = f.stat()
+            key = (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             key = None
         with self._lock:
@@ -634,6 +645,16 @@ class Viewer:
                                           "orch run <project> --resume --serve"}
         from ..cli import write_command
         write_command(self.run_dir, command)
+        if isinstance(command, SideChat) and command.close:
+            # The panel can discard its private draft once the controller confirms the fork ended.
+            path = command_reply_path(self.run_dir, command.id)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and self.orch_running():
+                reply = read_json(path)
+                if reply is not None:
+                    return reply
+                time.sleep(0.1)
+            return {"ok": False, "shown": "Still waiting for Orch to confirm the side chat ended. Try Close again."}
         return {"ok": True, "queued": True}
 
     def message(self, id: str) -> Optional[Message]:
@@ -749,7 +770,7 @@ def _handler(board: Board, preview_host: str = ""):
                 if api == "state":
                     self.js(board.dashboard_state() if one("view") == "board" else board.state())
                 elif api == "side-chat":
-                    status, data = board.side_chat(one("agent"), one("limit"))
+                    status, data = board.side_chat(one("agent"), one("limit"), one("opening"))
                     self.js(data, status)
                 elif api == "messages":
                     self.js(board.messages(q))

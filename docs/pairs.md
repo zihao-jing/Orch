@@ -16,14 +16,13 @@ you ── manager ──┬── worker-1    critic-1
 
 - **The manager** holds the goal, the milestones and the golden board, which never goes further down. It splits each
   milestone into tasks, one per worker, and writes each task's rubric, made of checkable items, in its task board
-  (`checklist-<N>.md`, a `## Task N: title (worker-1)` section per task). It asks you to confirm the rubrics before
-  any work starts.
+  (`checklist-<N>.md`, a `## Task N: title (worker-1)` section per task). During the day it asks you to confirm the rubrics before assigning work. In night mode it chooses the rubrics and proceeds.
 - **A worker** gets one task and its rubric from the manager. It works until every item holds, then reports in a few
   lines: status and the paths of the results. Orch cuts a report longer than 1500 characters (a review longer than
   4000) and tells the manager where the whole reply is (`rounds/rNNN/tNN-<agent>.output.md`). A reply that ends while
   a job is still running is recorded and shown on the dashboard, but it does not wake the manager.
 - **A critic** belongs to one worker. The manager asks it to check named files against the rubric; it never sees the
-  worker's report and never writes to the worker. It answers PASS or FAIL for each item and ends with
+  worker's report and never writes to the worker. It answers PASS or FAIL for each requested item and ends with
   `Verdict: PASS` or `Verdict: FAIL`. Nobody changes files on its behalf.
 
 A worker and its critic exchange nothing directly. Everything goes through the manager, which passes on only the task,

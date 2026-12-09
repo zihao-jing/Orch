@@ -19,6 +19,7 @@ from .contracts import (USER, AgentStatus, ErrorClass, FailCause, Health, Messag
 from .reminders import PROMPTS, given_to, writing_rules
 
 K = TextKey
+CRITIC_FILE_RULE = "Never change the project's files. Run only commands that write nothing outside temporary folders."
 
 # how a worker starts a job its CLI keeps track of (JOB-1; docs/probes)
 JOB_LINES: Dict[str, str] = {
@@ -272,13 +273,23 @@ def _manager_takeover(t: _Text) -> str:
             "you need; the first ones hold my goal and the plan. Then go on from where it stopped.")
 
 
+def _plan_request(t: _Text) -> str:
+    out = t.fill("My goal:\n\n{goal}\n\nPlease split it into milestones, one per line: "
+                 "“1. Short title — what has to be true when it is done”. Add a <summary> of what the plan covers. "
+                 "If I ask for changes, send the whole numbered list again.")
+    if t.snap.night or not t.snap.settings.approve_plan:
+        return out + " The first milestone starts automatically when you submit the plan."
+    return out + " Work starts once I approve the plan."
+
+
 def _milestone_start(t: _Text) -> str:
     last = t.fill("“{last_title}” is done. ") if t.get("last_title") else "I approved the plan. " \
         if t.get("approved_plan") else ""
     board = t.fill(" in your task board `{checklist_path}`") if t.get("checklist_path") else ""
+    next_step = ("Choose the rubrics and assign the work now." if t.snap.night else
+                 "Ask me to confirm the rubrics before you hand out the work.")
     return last + t.fill("The milestone “{title}” starts now.\n\n{text}\n\n") + (
-        "Split it into tasks, one per worker, and write each task's rubric" + board + ". Ask me to confirm the rubrics "
-        "before you hand out the work.")
+        "Split it into tasks, one per worker, and write each task's rubric" + board + ". " + next_step)
 
 
 def _gate_answers(t: _Text) -> str:
@@ -354,13 +365,14 @@ def _detail(t: _Text) -> str:
 
 
 def _discussion_apply(t: _Text) -> str:
-    out = ("I am applying our discussion now. Write to the others what we agreed, one complete message to each who is "
-           "concerned. If nothing changes for someone, write them nothing.")
-    d = t.snap.discussions.get(t.reader)
-    if t.get("milestone_change") or (d is not None and d.milestone_change):
-        out += " Include the whole new list of milestones in the numbered form."
     if t.role == Role.CRITIC:
-        out += " Also sum up in plain text what changes, without <silent/>."
+        out = "I am applying our discussion now. Summarize what we agreed in one plain-text reply for the person who assigned the review."
+    else:
+        out = ("I am applying our discussion now. Write to the others what we agreed, one complete message to each who is "
+               "concerned. If nothing changes for someone, write them nothing.")
+        d = t.snap.discussions.get(t.reader)
+        if t.get("milestone_change") or (d is not None and d.milestone_change):
+            out += " Include the whole new list of milestones in the numbered form."
     return out + (t.fill("\n\n{request}") if t.get("request") else "")
 
 
@@ -469,10 +481,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
     K.MANAGER_TAKEOVER: _manager_takeover,
     # to the manager
     K.CRITIC_REPORT: _critic_report,
-    K.PLAN_REQUEST: "My goal:\n\n{goal}\n\nPlease split it into milestones, as a numbered list with one milestone per "
-                    "line: “1. Short title — what has to be true when it is done”. Add a <summary> of what the plan "
-                    "covers. If I ask for changes, send the whole "
-                    "list again. Nothing starts before I approve it.",
+    K.PLAN_REQUEST: _plan_request,
     K.PLAN_LIST_MISSING: "I found no list of milestones in your reply. Please send it as a numbered list, one milestone "
                          "per line: “1. Short title — what has to be true when it is done”.",
     K.MILESTONE_START: _milestone_start,
@@ -529,7 +538,7 @@ TEXTS: Dict[str, Union[str, Callable[[_Text], str]]] = {
                         "or follow an import before retrying.",
     K.REM_DEPENDENT_WORK: "Assign dependent work only when its inputs are ready.",
     K.REM_CRITIC_SILENT: "Use <silent/> while this round’s work is unfinished unless you need me to make a decision or change an instruction. Place it outside worker messages: </message> <silent/>.",
-    K.REM_CRITIC_BOUNDARY: "Ask the paired critic to check the named rubric section and files. Leave out the worker's report.",
+    K.REM_CRITIC_BOUNDARY: "If the work is ready for review, name the rubric items and files for the paired critic to check. Leave out the worker's report.",
     K.REM_WRITING: lambda t: "\n".join(t.fill(str(x)) for x in t.get("rules") or []),
     # gates Orch opens, for the user
     K.GATE_PLAN: lambda t: "The plan is ready for your approval.\n\n" + _bullets(t.get("milestones")),
@@ -597,6 +606,9 @@ def render(snap: Snapshot, message: Message) -> Rendered:
         t = _Text(snap, message.text, message.recipient, message.body, given_to(agent) if agent else {})
         text = _compose(t)
         given.update(t.given)
+    if snap.run.side_chat and snap.run.side_role == Role.CRITIC and agent and not given_to(agent).get("critic_file_rule"):
+        # A resumed CLI can still have the private prompt from before side chats retained this rule.
+        return Rendered(f"{text}\n\n<system-reminder>\n{CRITIC_FILE_RULE}\n</system-reminder>", {"critic_file_rule": "1"})
     if agent is None or snap.run.side_chat:
         return Rendered(text)
     refs, shown = reminders.lines(snap, message, random.Random(message.id))
@@ -620,9 +632,11 @@ def words(ref: TextRef, snap: Snapshot) -> str:
     return _compose(_Text(snap, ref))
 
 
-def system_prompt(snap: Snapshot, agent: str) -> str:
+def system_prompt(snap: Snapshot, agent: str, backend: Optional[str] = None) -> str:
     """Role, protocol and writing rules of an agent. Orch's own files, never a project's copy (PRM-2)."""
     if snap.run.side_chat:
+        if snap.run.side_role == Role.CRITIC:
+            return CRITIC_FILE_RULE + "\n\n" + snap.run.goal
         return snap.run.goal
     a = snap.agents[agent]
     if a.role == Role.FIXER:
@@ -631,7 +645,9 @@ def system_prompt(snap: Snapshot, agent: str) -> str:
               "golden_board": f"The golden board (`{_relative(snap, snap.golden.path)}`)" if snap.golden.path
               else "The golden board",
               "checklist": _checklist_place(snap),
-              "job_line": JOB_LINES.get(a.choice.backend, "Use your program's own background option to start one.")}
+              "critic_file_rule": CRITIC_FILE_RULE,
+              "job_line": JOB_LINES.get(backend if backend is not None else a.choice.backend,
+                                        "Use your program's own background option to start one.")}
     parts = [_prompt(f"{a.role.value}.md", values), _prompt(f"protocol/{a.role.value}.md", values)]
     if a.role in (Role.MANAGER, Role.CRITIC, Role.WORKER):
         parts.append("How to write\n\n" + _fill(_bullets(writing_rules(a.role)), values))

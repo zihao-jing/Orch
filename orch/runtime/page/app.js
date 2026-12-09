@@ -1367,7 +1367,27 @@
     markSeen();
     $("talkin").focus();
   }
-  function closeTalk() { $("talk").hidden = true; $("talkbtn").setAttribute("aria-expanded", "false"); $("talkbtn").focus(); }
+  async function closeTalk() {
+    if (closingTalk) return;
+    closingTalk = true;
+    busy($("talkclose"), true);
+    try {
+      for (const view of panelSideChats.values()) {
+        await view.ready;
+        const reply = await cmd("SideChat", {agent: view.agent, opening: view.opening, close: true});
+        if (!reply?.ok) return;
+        if (!reply.closed) toast("Restart Orch to enable ending side chats when Talk closes.");
+        forgetSide(view);
+      }
+      $("talk").hidden = true;
+      $("talkbtn").setAttribute("aria-expanded", "false");
+      $("talkbtn").focus();
+    } finally {
+      closingTalk = false;
+      busy($("talkclose"), false);
+      renderTalk();
+    }
+  }
   function latestSeq() { return S.latest_seq ?? messages().at(-1)?.seq ?? 0; }
   function markSeen() { if (S) { seenSeq = latestSeq(); store.set("orch-seen", String(seenSeq)); } renderBadge(); }
   function renderBadge() {
@@ -1376,13 +1396,25 @@
     const n = S.inbox_seqs ? S.inbox_seqs.filter(seq => seq > seenSeq).length : messages().filter(m => m.recipient === "user" && m.seq > seenSeq && m.sender !== "orch").length;
     paint($("talkbadge"), String(n) + $("talk").hidden, () => n && $("talk").hidden ? h("span", { class: "badge" }, String(n)) : []);
   }
-  let talkPage, sideView;
+  let talkPage, sideView, closingTalk = false;
+  const panelSideChats = new Map();
   const draftKey = () => (sideView ? "side:" : "talk:") + who;
+  function forgetSide(view) {
+    if (panelSideChats.get(view.agent) !== view) return;
+    panelSideChats.delete(view.agent);
+    clearDraft("side:" + view.agent);
+    if (sideView === view) sideView = null;
+  }
   async function refreshSide(view = sideView) {
-    if (!view || view !== sideView || view.loading || $("talk").hidden) return;
+    if (!view || view !== sideView || !view.opened || view.loading || closingTalk || $("talk").hidden) return;
     view.loading = true;
     try {
-      const data = await getJson("api/side-chat?agent=" + encodeURIComponent(view.agent) + "&limit=" + view.limit);
+      const data = await getJson("api/side-chat?" + new URLSearchParams({agent: view.agent, opening: view.opening, limit: view.limit}));
+      if (data.closed) {
+        forgetSide(view);
+        renderTalk();
+        return;
+      }
       view.rows = data.messages;
       view.more = data.more;
       view.status = data.status;
@@ -1391,12 +1423,24 @@
     if (sideView === view) renderTalk();
   }
   async function toggleSide() {
+    if (closingTalk) return;
     if (sideView) { sideView = null; renderTalk(true); return; }
-    const view = sideView = {agent: who, rows: [], limit: L.LIST_PAGE, status: "Opening…"};
+    let view = panelSideChats.get(who);
+    if (!view) {
+      view = {agent: who, opening: L.newId(), rows: [], limit: L.LIST_PAGE, status: "Opening…"};
+      panelSideChats.set(who, view);
+    }
+    view.ready ||= cmd("SideChat", {agent: who, id: view.opening});
+    sideView = view;
     renderTalk(true);
-    const reply = await cmd("SideChat", {agent: view.agent});
-    if (sideView !== view) return;
-    if (!reply?.ok) { sideView = null; renderTalk(true); return; }
+    const reply = await view.ready;
+    if (!reply?.ok) {
+      if (reply) panelSideChats.delete(view.agent);
+      else view.ready = null; // The open may have reached Orch. Retry with the same id.
+      if (sideView === view) { sideView = null; renderTalk(true); }
+      return;
+    }
+    view.opened = true;
     refreshSide(view);
   }
   function renderPrivateTalk(view) {
@@ -1411,7 +1455,7 @@
     if (changed && near) log.scrollTop = log.scrollHeight;
     $("talk-h").textContent = "Side chat with";
     $("talkstatus").textContent = view.status || "";
-    busy($("talksend"), sendingTalk.has(draftKey()));
+    busy($("talksend"), !view.opened || closingTalk || sendingTalk.has(view));
   }
   async function fetchTalk(view, older = false) {
     if (view.busy) return;
@@ -1513,12 +1557,13 @@
     paint($("talkacts"), JSON.stringify([isLead, !!disc, applying, changing, who, S.run && S.run.project]), () => [
       isLead && disc ? [h("button", { type: "button", class: "sm ok", disabled: applying || changing, "aria-busy": String(applying), on: { click: applyDiscussion } }, applying ? "Applying…" : "Apply discussion"),
         h("button", { type: "button", class: "sm", disabled: applying || changing, "aria-busy": String(changing), on: { click: endDiscussion } }, changing ? "Ending…" : "End without applying")] : null,
-      isLead && !disc ? h("button", { type: "button", class: "sm", title: "Messages to other agents wait until you apply the discussion", disabled: changing, "aria-busy": String(changing), on: { click: () => changeDiscussion(who, true) } }, changing ? "Starting…" : "Discuss") : null,
+      isLead && !disc ? h("button", { type: "button", class: "sm", title: "Discuss privately until you choose to apply the outcome", disabled: changing, "aria-busy": String(changing), on: { click: () => changeDiscussion(who, true) } }, changing ? "Starting…" : "Discuss") : null,
       a.id && (isLead || a.role === "worker") ? terminalLink(a) : null,
     ]);
     paint($("talkinfo"), JSON.stringify([!!disc, disc && disc.phase, who]), () =>
       disc ? h("div", { class: "banner info" }, disc.phase === "applying" ? "Applying the discussion. Waiting for the agent to finish."
-        : "A discussion is open. What " + nm(who) + " writes to others is a draft until you apply it.") : []);
+        : a.role === "critic" ? "A discussion is open. Apply it to send the critic’s summary to the manager."
+        : "A discussion is open. Apply it to have " + nm(who) + " send the agreed instructions.") : []);
   }
   async function applyDiscussion() {
     const agent = who, disc = S.discussions[agent];
@@ -1557,19 +1602,19 @@
   async function sendTalk() {
     const agent = who, input = $("talkin"), value = input.value, text = value.trim();
     const view = sideView, key = draftKey();
-    if (!text || sendingTalk.has(view ? key : agent)) return;
+    if (!text || closingTalk || (view && !view.opened) || sendingTalk.has(view || agent)) return;
     const previous = latestSeq();
-    sendingTalk.add(view ? key : agent);
+    sendingTalk.add(view || agent);
     renderTalk();
     try {
-      const r = await cmd(view ? "SideChat" : "Chat", { agent, text });
-      if (r?.ok) {
+      const r = await cmd(view ? "SideChat" : "Chat", view ? {agent, text, opening: view.opening} : {agent, text});
+      if (r?.ok && (!view || panelSideChats.get(agent) === view)) {
         if (!view && !r.queued) acknowledgedTalk.set(agent, previous);
         if (drafts[key] === value) clearDraft(key);
         if (draftKey() === key && input.value === value) { input.value = ""; fitTalkInput(); }
         if (view) refreshSide(view);
       }
-    } finally { sendingTalk.delete(view ? key : agent); renderTalk(); }
+    } finally { sendingTalk.delete(view || agent); renderTalk(); }
   }
 
   // model window

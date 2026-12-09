@@ -136,6 +136,8 @@ class TestModels(RuntimeCase):
         self.wait_for(lambda: self.state.agents[W1].choice == BACKUP, "backup choice", limit=100, real_io=True)
         self.assert_received_once(LEAD, key=C.TextKey.HANDOVER_REQUEST_CRITIC)
         self.assert_received_once(W1, body="Recover with the clean dataset.", backend="codex")
+        self.assertIn("yield_time_ms", self.cli(W1, "codex").starts[-1][0].system_prompt)
+        self.assertNotIn("run_in_background", self.cli(W1, "codex").starts[-1][0].system_prompt)
         self.assertNotEqual(self.state.agents[W1].session.session_id, old)
         errors = [ev for ev in self.cli(W1).log if isinstance(ev, C.TurnEnded)
                   and ev.error == C.ErrorClass.TRANSIENT]
@@ -144,6 +146,8 @@ class TestModels(RuntimeCase):
         self.wait_for(lambda: self.state.agents[W1].choice == CLAUDE, "return to saved main session",
                       limit=40, real_io=True)
         self.assert_received_once(W1, key=C.TextKey.SESSION_RETURN)
+        self.assertIn("run_in_background", self.cli(W1).starts[-1][0].system_prompt)
+        self.assertNotIn("yield_time_ms", self.cli(W1).starts[-1][0].system_prompt)
         self.assertEqual(self.state.agents[W1].session.session_id, old)
 
     def test_S11_REC_2_REC_6_billing_isolated_then_smoke_closes_gate(self):

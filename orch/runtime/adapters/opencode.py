@@ -350,7 +350,7 @@ class OpenCodeAdapter(BaseAdapter):
         self.dir = Path(spec.run_dir or tempfile.mkdtemp(prefix="orch-oc-")) / "cli" / spec.agent
         self.dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.dir, 0o700)
-        self._finish_stop()
+        self.wait_stopped()
         config, agent = self._server_config(spec)
         adopted = self._adopt()
         if not adopted:
@@ -1082,13 +1082,14 @@ class OpenCodeAdapter(BaseAdapter):
             pass
         return [self._ev(ProcessExited, f"exit:{self.pid}", self._anchor, asked=True)]
 
-    def _finish_stop(self) -> None:
-        """A start waits for the end of the server an earlier stop() sent away."""
+    def wait_stopped(self) -> bool:
+        """Finish the pending stop, including killing a server that ignored SIGTERM."""
         end = time.monotonic() + self.stop_grace + 2
         while self._stopping and time.monotonic() < end:
             self._queue += self._stop_events()
             if self._stopping:
                 time.sleep(0.1)
+        return self._stopping is None
 
     def compact(self) -> bool:
         if not (self.sid and self.attached) or self._open:

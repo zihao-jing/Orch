@@ -625,22 +625,42 @@ global.SC = {
     assert.strictEqual(posts.length, 2); assert.strictEqual(lastPost().jobs, 'stop');
     assert.notStrictEqual(posts[0].id, posts[1].id);
   },
-  async privateTalk({assert, $, byText, click, lastPost, posts, type}) {
+  async privateTalk({assert, $, byText, click, lastPost, posts, type, setReply, settle}) {
     await click($('talkbtn'));
     const input = $('talkin');
     input.scrollHeight = 96; type(input, 'Main draft');
     assert.strictEqual(input.style.height, '98px');
     await click($('sidechat'));
     assert.strictEqual(lastPost().type, 'SideChat');
+    const first = lastPost().id;
     assert.strictEqual(input.value, '');
     assert.ok($('talklog').textContent.includes('Private reply'));
     type(input, 'Private question'); await click($('talksend'));
     assert.deepStrictEqual([lastPost().type, lastPost().text], ['SideChat', 'Private question']);
+    assert.strictEqual(lastPost().opening, first);
     assert.ok(!byText($('talklog'), 'Send to main'));
     await click($('sidechat')); assert.strictEqual(input.value, 'Main draft');
     assert.deepStrictEqual(posts.map(p => p.type), ['SideChat', 'SideChat']);
     assert.ok(!$('talklog').textContent.includes('Private reply'));
-    input.scrollHeight = 20; type(input, 'x');
+    await click($('sidechat')); type(input, 'Unsent private draft');
+    await click($('sidechat')); assert.strictEqual(posts.length, 2);
+    await click($('talkclose'));
+    assert.ok($('talk').hidden);
+    assert.deepStrictEqual([lastPost().type, lastPost().opening, lastPost().close], ['SideChat', first, true]);
+    await click($('talkbtn')); assert.strictEqual(input.value, 'Main draft');
+    // Close during a pending open. The end must address the branch that eventually opens.
+    let finish;
+    setReply(b => b.close ? {ok:true, closed:true} : new Promise(resolve => { finish = resolve; }));
+    $('sidechat').fire('click'); await settle();
+    const second = lastPost().id;
+    assert.notStrictEqual(second, first);
+    assert.strictEqual(input.value, '');
+    $('talkclose').fire('click'); await settle();
+    assert.strictEqual(lastPost().id, second);
+    finish({ok:true}); await settle();
+    assert.ok($('talk').hidden);
+    assert.deepStrictEqual([lastPost().opening, lastPost().close], [second, true]);
+    await click($('talkbtn')); input.scrollHeight = 20; type(input, 'x');
     assert.strictEqual(input.style.height, '44px');
   },
   async talk({assert, $, click, lastPost, type, byText, clipboard, getState, refresh, posts, setReply, settle}) {

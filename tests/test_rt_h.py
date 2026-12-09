@@ -147,6 +147,11 @@ class TestTexts(unittest.TestCase):
         m = message("x2", "manager", "critic", "Verdict: PASS", key=TextKey.CRITIC_REPORT,
                     values={"critic": "critic", "full": ""})
         self.assertTrue(texts.render(snapshot(), m).text.startswith("Review from critic-1:\n\nVerdict: PASS"))
+
+    def test_worker_question_does_not_imply_readiness_for_review(self):
+        question = message("ask", "manager", "worker-1", "Which file should I use?", key=TextKey.WORKER_FINAL,
+                           values={"worker": "worker-1"})
+        self.assertIn("If the work is ready for review", texts.render(snapshot(), question).text)
     def test_REC_10_monitor_report_gives_the_status_once(self):
         out = texts._compose(texts._Text(snapshot(), C.TextRef(TextKey.MONITOR_REPORT, {
             "worker": "worker-1", "health": "off_track", "minutes": 9}), "critic", "off-track\nIt edits the docs."))
@@ -233,8 +238,9 @@ class TestPrompts(unittest.TestCase):
     def test_MS_7_PRM_8(self):
         p = self.prompts()
         self.assertIn("task board", p["manager"])
-        self.assertIn("in night mode it starts at once", p["manager"])
-        self.assertIn("ask me to confirm its rubric", p["manager"])
+        self.assertIn("During the day, ask me to confirm", p["manager"])
+        self.assertIn("In night mode, choose the rubric and proceed.", p["manager"])
+        self.assertIn("every requested item passes", p["critic"])
         self.assertIn("at most 3 lines", p["monitor"])
     def test_JOB_1_one_line_for_the_backend_of_the_worker(self):
         marks = {"claude": "run_in_background: true`.", "qoder": "up to 7200000", "qwen": "is_background: true",
@@ -325,8 +331,22 @@ class TestReview(unittest.TestCase):
 
     def test_discussion_apply_asks_the_critic_for_a_plain_summary(self):
         snap = snapshot(C.Discussion("critic", T0))
-        out = texts.render(snap, message("x1", "critic", key=TextKey.DISCUSSION_APPLY, values={"request": ""})).text
-        self.assertIn("without <silent/>", out)
+        out = texts.render(snap, message("x1", "critic", key=TextKey.DISCUSSION_APPLY, values={"request": "Include the deadline."})).text
+        self.assertIn("one plain-text reply", out)
+        self.assertIn("Include the deadline.", out)
+        self.assertNotIn("Write to the others", out)
+
+    def test_plan_and_rubric_approval_wording_tracks_runtime_settings(self):
+        for night in (False, True):
+            for approve_plan in (False, True):
+                with self.subTest(night=night, approve_plan=approve_plan):
+                    snap = snapshot(night=night, settings=C.Settings(approve_plan=approve_plan))
+                    plan = texts.words(C.TextRef(TextKey.PLAN_REQUEST, {"goal": "Build it."}), snap)
+                    self.assertEqual("once I approve" in plan, approve_plan and not night)
+                    self.assertEqual("starts automatically" in plan, not approve_plan or night)
+                    start = texts.words(C.TextRef(TextKey.MILESTONE_START, values(TextKey.MILESTONE_START)), snap)
+                    self.assertEqual("Ask me to confirm" in start, not night)
+                    self.assertEqual("assign the work now" in start, night)
 
 
 class TestReminders(unittest.TestCase):

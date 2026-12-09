@@ -654,7 +654,7 @@ def _terminal_new_run(a: argparse.Namespace, run: Path) -> int:
     resolved_choice = rt_models.resolve(base_choice, settings_data, agent_yaml)
     cwd = sess.cwd or ag.cwd or snap.run.workspace or "."
     try:
-        sys_prompt = rt_texts.system_prompt(snap, ag.id)
+        sys_prompt = rt_texts.system_prompt(snap, ag.id, resolved_choice.backend)
     except Exception:
         sys_prompt = ""
     spec = AgentSpec(

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -61,6 +62,10 @@ ENGINE_ACTIONS = (Send, Release, Resend, ReleaseAgent, RecordDecision, StartSwit
 FIXED = ("sender", "recipient", "body", "text", "needs_answer", "trigger", "turn", "gates", "continues", "when_idle", "via_cli")
 
 T = TypeVar("T")
+
+
+def command_reply_path(run_dir: Path, command_id: str) -> Path:
+    return run_dir / "commands" / "replies" / (hashlib.sha256(command_id.encode()).hexdigest() + ".json")
 
 
 class StoreError(Exception):

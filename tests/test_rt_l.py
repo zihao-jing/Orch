@@ -11,7 +11,7 @@ from unittest.mock import patch
 from rt_helpers import C, CLAUDE, T0, agent, snapshot
 from orch.runtime.adapters.mock import ALL_CAPS, FakeClock, MockAdapter, MockCLI, Reply
 from orch.runtime import routing, supervisor, workers
-from orch.runtime.board import Board
+from orch.runtime.board import Board, Viewer
 from orch.runtime.engine import Engine
 
 
@@ -101,6 +101,88 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(engine.submit(command)["ok"])
         self.assertEqual(len(engine._side_engines[worker.id][0].messages()[0]), 2)
         self.assertFalse(engine.messages()[0])
+
+    def test_critic_side_chat_keeps_its_read_only_rule_across_reopen(self):
+        cli, critic = self.cli("critic")
+        engine = self.engine([critic])
+        engine.submit(C.SideChat(critic.id, id="open"))
+        self.assertIn("Never change the project's files", cli.starts[-1][0].system_prompt)
+        side = engine._side_engines[critic.id][0]
+        # Older private runs used the worker role for routing and saved no parent role.
+        side.store.configure(run=replace(side.store.snapshot().run, side_role=None))
+        engine.close()
+        engine = self.engine()
+        side = engine._side_engines[critic.id][0]
+        cli.script(Reply("First answer.", after=0), Reply("Second answer.", after=0))
+        for mid in ("first", "second"):
+            engine.submit(C.SideChat(critic.id, id=mid, text=mid))
+            side.step()
+        self.assertIn("Never change the project's files", cli.sent[-2][1])
+        self.assertEqual(cli.sent[-1][1], "second")
+        self.assertEqual([m.body for m in side.messages()[0]], ["first", "First answer.", "second", "Second answer."])
+        self.assertFalse(engine.messages()[0])
+
+    def test_closing_talk_stops_only_its_fork_and_reopens_from_current_main(self):
+        main, worker = self.cli()
+        engine = self.engine([worker])
+        main.script(Reply("main answer", after=60))
+        self.chat(engine, "main task")
+        engine.step()
+        branch = MockCLI(self.clock, worker.id)
+        branch.script(Reply("private answer", after=60))
+        self.factories["claude"] = lambda: MockAdapter(self.clock, branch)
+        board = Board(engine, self.path)
+        opened = C.SideChat(worker.id, id="open-private")
+        first = engine.submit(opened)["branch"]
+        send = C.SideChat(worker.id, id="send-private", opening=opened.id, text="private question")
+        close = C.SideChat(worker.id, id="close-private", opening=opened.id, close=True)
+        self.assertTrue(engine.submit(send)["ok"])
+        self.assertTrue(board.side_chat(worker.id, opening=opened.id)[1]["messages"])
+        self.assertTrue(engine.submit(close)["ok"])
+        self.assertFalse(branch.alive)
+        self.assertTrue(main.alive)
+        self.assertEqual(engine.store.snapshot().agents[worker.id].status, C.AgentStatus.WRITING)
+        self.assertTrue(board.side_chat(worker.id, opening=opened.id)[1]["closed"])
+        self.assertFalse(engine._side_engines)
+        self.assertEqual(engine.submit(opened)["branch"], first)  # delayed duplicate open
+        self.assertFalse(engine._side_engines)
+        self.clock.advance(60)
+        engine.step()
+        self.assertEqual([m.body for m in engine.messages()[0]], ["main task", "main answer"])
+        engine.close()
+        self.factories["claude"] = lambda: MockAdapter(self.clock, main)
+        engine = self.engine()
+        self.assertFalse(engine._side_engines)
+        self.factories["claude"] = lambda: MockAdapter(self.clock, branch)
+        fresh = replace(opened, id="open-fresh")
+        self.assertNotEqual(engine.submit(fresh)["branch"], first)
+        self.assertEqual(branch.starts[-1][0].fork_from, main.session_id)
+        self.assertIn("main answer", branch.starts[-1][0].system_prompt)
+        self.assertTrue(board.side_chat(worker.id, opening=opened.id)[1]["closed"])
+        self.assertEqual(board.side_chat(worker.id, opening=fresh.id)[1]["messages"], [])
+        self.assertFalse(engine.submit(replace(send, id="late-send"))["ok"])
+        self.assertTrue(engine.submit(replace(close, id="late-close"))["ok"])
+        self.assertTrue(branch.alive)
+
+    def test_standalone_board_waits_for_side_chat_close(self):
+        cli, worker = self.cli()
+        engine = self.engine([worker])
+        board = Board(Viewer(self.path), self.path)
+        opening = {"type": "SideChat", "agent": worker.id, "id": "open-on-disk"}
+        self.assertTrue(board.command(opening)[1]["queued"])
+        self.assertEqual(board.side_chat(worker.id, opening=opening["id"])[1]["status"], "Opening…")
+        engine.step()
+        self.assertTrue(cli.alive)
+        stop = threading.Event()
+        thread = threading.Thread(target=engine.run, args=(stop,))
+        thread.start()
+        try:
+            close = {**opening, "id": "close-on-disk", "opening": opening["id"], "close": True}
+            self.assertTrue(board.command(close)[1]["closed"])
+            self.assertFalse(cli.alive)
+        finally:
+            stop.set()
+            thread.join()
 
     def test_trash_restore_keeps_sessions_and_routes_current_pair_names(self):
         pair = [agent("worker-1", proc=None), agent("critic", proc=None),

@@ -1101,6 +1101,7 @@ class RunInfo:
     version: str = ""  # Orch's version
     side_chat: bool = False
     fork_from: str = ""
+    side_role: Optional[Role] = None  # role in the parent run, independent of private chat routing
 
 
 def _paired_name(snap: "Snapshot", critic: str) -> bool:
@@ -1540,8 +1541,10 @@ class CriticTell(Chat):
 
 @dataclass(frozen=True)
 class SideChat(UserCommand):
-    """Open the private branch, optionally send a message."""
+    """Open the private branch. Subsequent sends and closes can target that opening's command id."""
     text: str = ""
+    opening: str = ""
+    close: bool = False
 
 
 @dataclass(frozen=True)
@@ -2228,7 +2231,7 @@ class Rendered:
 #   texts.render(snap: Snapshot, message: Message) -> Rendered                   with the reminder; its random picks
 #                                                                                use message.id as the seed
 #   texts.words(ref: TextRef, snap: Snapshot) -> str                             gates, command replies, notices
-#   texts.system_prompt(snap: Snapshot, agent: str) -> str
+#   texts.system_prompt(snap: Snapshot, agent: str, backend: Optional[str] = None) -> str
 #   models.module(settings: Dict) -> Module
 #   models.resolve(choice: Choice, settings: Dict, agent_yaml: Dict) -> Choice   env and options complete
 #   models.catalog(settings: Dict, listed: Dict[str, List[ModelInfo]]) -> List[ModelInfo]    listed: by backend

@@ -24,7 +24,7 @@ from .adapters.base import AdapterError, ProcessNotRunning
 from .adapters.claude import surviving_shell_jobs
 from .adapters.codex import CodexAdapter, codex_env
 from .adapters.opencode import OpenCodeAdapter
-from .store import Store, StoreError
+from .store import Store, StoreError, command_reply_path
 
 LOG = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ class Engine:
         self.tick_s = settings.get("tick_s", 5)
         self.jobs_check_s = settings.get("jobs_check_s", 60)
 
-    def start(self, snap_or_none: Optional[C.Snapshot], goal: str = "") -> None:
+    def start(self, snap_or_none: Optional[C.Snapshot], goal: str = "", *, side_role: Optional[C.Role] = None) -> None:
         """`goal`: the monitor's goal from its config. A saved run that began with no goal takes it now, as long as
         the manager has not planned anything yet."""
         with self._lock:
@@ -79,7 +79,10 @@ class Engine:
             self.store = (Store(self.run_dir, self.clock, **options) if snap_or_none is None else
                           Store.create(self.run_dir, self.clock, snap_or_none, **options))
             saved = self.store.snapshot()
-            if snap_or_none is None and goal.strip() and not saved.run.goal.strip() and not saved.milestones:
+            if saved.run.side_chat:
+                if side_role is not None and saved.run.side_role != side_role:
+                    self.store.configure(run=replace(saved.run, side_role=side_role))
+            elif snap_or_none is None and goal.strip() and not saved.run.goal.strip() and not saved.milestones:
                 self.store.configure(run=replace(saved.run, goal=goal.strip()))
             self._starting, self._closed, self._stop_requested = True, False, False
             self._smoked = SimpleQueue()
@@ -99,10 +102,12 @@ class Engine:
             self._fill_catalog()
             if snap_or_none is None and not saved.run.side_chat:
                 for a in saved.agents.values():
-                    if a.is_open and (self.run_dir / "side-chats" / a.id / "state.json").is_file():
+                    if (self.run_dir / "side-chats" / a.id / "state.json").is_file():
                         try:
-                            self._side_chat(C.SideChat(agent=a.id))
-                        except (OSError, StoreError, ValueError, KeyError) as exc:
+                            side = self._open_side_chat(a)
+                            if side.store.snapshot().agents[a.id].stopped_by_user or not a.is_open:
+                                self._end_side_chat(a.id)
+                        except (OSError, StoreError, RuntimeError, ValueError, KeyError) as exc:
                             LOG.warning("Could not reopen side chat for %s: %s", a.id, type(exc).__name__)
 
     def _fill_catalog(self) -> None:
@@ -153,7 +158,7 @@ class Engine:
                     if connected:
                         self.store.set_agent(agent.id, caps=adapter.caps)
                     attached[agent.id] = (adapter, agent.proc, connected)
-                    self._remember_prompt(agent.id)
+                    self.store.system_prompts[agent.id] = texts.system_prompt(self.store.snapshot(), agent.id, choice.backend)
                 except Exception as exc:
                     failures[agent.id] = (agent.proc, exc)
         if self.store.pending is not None:
@@ -404,55 +409,95 @@ class Engine:
         return self.run_dir / "commands"
 
     def _reply_path(self, command_id: str) -> Path:
-        return self._command_dir() / "replies" / (hashlib.sha256(command_id.encode()).hexdigest() + ".json")
+        return command_reply_path(self.run_dir, command_id)
+
+    def _end_side_chat(self, agent: str) -> None:
+        side, stop, thread = self._side_engines[agent]
+        history = self.run_dir / "side-chat-history"
+        history.mkdir(exist_ok=True)
+        if not side._closed:
+            side.stop_agents()
+            if side.store.snapshot().agents[agent].proc or side.adapters:
+                raise RuntimeError("The private CLI is still stopping.")
+            stop.set()
+            thread.join()
+            side.close()
+        side.run_dir.rename(history / (agent + "-" + os.urandom(8).hex()))
+        del self._side_engines[agent]
 
     def _side_chat(self, command: C.SideChat) -> Dict[str, Any]:
         snap = self.store.snapshot()
         a = snap.agents.get(command.agent)
+        if command.close or command.opening:
+            if not command.opening:
+                return {"ok": False, "shown": "Choose the side chat to close."}
+            opened = self._saved_reply(C.SideChat(id=command.opening))
+            active = self._side_engines.get(command.agent)
+            if not active or active[0].store.snapshot().run.id != opened.get("branch"):
+                return {"ok": True, "closed": True} if command.close else {"ok": False, "shown": "This side chat has ended."}
+            if command.close:
+                try:
+                    self._end_side_chat(command.agent)
+                except (OSError, RuntimeError, StoreError):
+                    LOG.exception("Could not close side chat for %s", command.agent)
+                    return {"ok": False, "shown": "Could not finish closing the side chat. Try Close again."}
+                return {"ok": True, "closed": True}
         if snap.run.side_chat or not a or not a.is_open:
             return {"ok": False, "shown": "This agent is closed."}
-        if a.id not in self._side_engines:
-            directory = self.run_dir / "side-chats" / a.id
-            side = Engine(directory, self.clock, self.factories,
-                          {**self.settings, "audit_every": 0, "list_models": False}, [routing.module(), recovery.module()])
-            initial = None
-            if not (directory / "state.json").exists():
-                # Capture context at branch creation even when the first question comes later.
-                recent, _ = self.store.messages(limit=8, agent=a.id)
-                context = [f"Private side chat with {a.display or a.id}. Answer the user directly. "
-                           "Your answers stay in this conversation.", "Project goal: " + snap.run.goal]
-                if a.assignment:
-                    original = self.store.message(a.assignment.message_id)
-                    context.append("Current assignment: " + C.redact(original.body if original else a.assignment.line)[:2400])
-                context.extend(f"{m.sender} to {m.recipient}: {C.redact(m.body)[:1200]}" for m in recent if m.body)
-                turn = snap.turns.get(a.id)
-                if turn and turn.text:
-                    context.append("Latest output: " + C.redact(turn.text)[-2400:])
-                run = C.RunInfo(id=snap.run.id + "-side-" + a.id, project=snap.run.project,
-                                workspace=snap.run.workspace, run_dir=str(directory), started=self.clock.now(),
-                                side_chat=True, fork_from=a.session.session_id if a.session else "",
-                                goal="\n".join(context))
-                role = C.Role.FIXER if a.role == C.Role.FIXER else C.Role.WORKER
-                copy = C.Agent(a.id, role, a.display, a.cwd, choice=self._session_choice(a), choices=list(a.choices),
-                               idle_since=self.clock.now())
-                initial = C.Snapshot(run=run, agents={a.id: copy})
-            side.start(initial)
-            stop = threading.Event()
-            thread = threading.Thread(target=side.run, args=(stop,), daemon=True)
-            try:
-                if initial:
-                    side._open(a.id, initial.agents[a.id].choice, None, "side-open")
-                thread.start()
-            except BaseException:
-                side.close()
-                raise
-            self._side_engines[a.id] = side, stop, thread
-        side = self._side_engines[a.id][0]
-        return side.submit(C.Chat(a.id, command.at, command.id, text=command.text)) if command.text.strip() else {"ok": True}
+        side = self._open_side_chat(a)
+        if command.text.strip():
+            return side.submit(C.Chat(a.id, command.at, command.id, text=command.text))
+        return {"ok": True, "branch": side.store.snapshot().run.id}
+
+    def _open_side_chat(self, a: C.Agent) -> Engine:
+        if a.id in self._side_engines:
+            return self._side_engines[a.id][0]
+        snap = self.store.snapshot()
+        directory = self.run_dir / "side-chats" / a.id
+        side = Engine(directory, self.clock, self.factories,
+                      {**self.settings, "audit_every": 0, "list_models": False}, [routing.module(), recovery.module()])
+        initial = None
+        if not (directory / "state.json").exists():
+            # Capture context at branch creation even when the first question comes later.
+            recent, _ = self.store.messages(limit=8, agent=a.id)
+            context = [f"Private side chat with {a.display or a.id}. Answer the user directly. "
+                       "Your answers stay in this conversation.", "Project goal: " + snap.run.goal]
+            if a.assignment:
+                original = self.store.message(a.assignment.message_id)
+                context.append("Current assignment: " + C.redact(original.body if original else a.assignment.line)[:2400])
+            context.extend(f"{m.sender} to {m.recipient}: {C.redact(m.body)[:1200]}" for m in recent if m.body)
+            turn = snap.turns.get(a.id)
+            if turn and turn.text:
+                context.append("Latest output: " + C.redact(turn.text)[-2400:])
+            run = C.RunInfo(id=snap.run.id + "-side-" + a.id + "-" + os.urandom(8).hex(), project=snap.run.project,
+                            workspace=snap.run.workspace, run_dir=str(directory), started=self.clock.now(),
+                            side_chat=True, side_role=a.role, fork_from=a.session.session_id if a.session else "",
+                            goal="\n".join(context))
+            role = C.Role.FIXER if a.role == C.Role.FIXER else C.Role.WORKER
+            copy = C.Agent(a.id, role, a.display, a.cwd, choice=self._session_choice(a), choices=list(a.choices),
+                           idle_since=self.clock.now())
+            initial = C.Snapshot(run=run, agents={a.id: copy})
+        side.start(initial, side_role=a.role)
+        stop = threading.Event()
+        thread = threading.Thread(target=side.run, args=(stop,), daemon=True)
+        try:
+            if initial:
+                side._open(a.id, initial.agents[a.id].choice, None, "side-open")
+            thread.start()
+        except BaseException:
+            side.close()
+            raise
+        self._side_engines[a.id] = side, stop, thread
+        return side
 
     def _command(self, command: C.UserCommand, confirm: Optional[Future] = None) -> Dict[str, Any]:
         if isinstance(command, C.SideChat):
-            return self._side_chat(command)
+            path = self._reply_path(command.id)
+            if path.is_file():
+                return self._saved_reply(command)
+            reply = self._side_chat(command)
+            self._write(path, json.dumps(reply))
+            return reply
         gates = ()
         if confirm is not None and isinstance(command, (C.DiscussionApply, C.GateAnswer)):
             gates = [g.id for g in self.store.snapshot().open_gates()]
@@ -496,9 +541,7 @@ class Engine:
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 LOG.warning("Cannot read command %s: %s", path.name, exc)
                 continue
-            reply = self._command(command)
-            if isinstance(command, C.SideChat):
-                self._write(self._reply_path(command.id), json.dumps(reply))
+            self._command(command)
             path.unlink(missing_ok=True)
             happened = True
             if self._stop_requested:
@@ -842,7 +885,7 @@ class Engine:
             resolved = replace(resolved, options=options)
         parent = snap.run.fork_from if not session and not agent.sessions else ""
         return C.AgentSpec(name, agent.role, resolved, (session.cwd if session else "") or agent.cwd,
-                           texts.system_prompt(snap, name), str(run_dir), parent)
+                           texts.system_prompt(snap, name, resolved.backend), str(run_dir), parent)
 
     def _make_adapter(self, name: str, choice: C.Choice) -> C.Adapter:
         if choice.backend not in self.factories:
@@ -851,9 +894,6 @@ class Engine:
         self.adapters[name] = adapter
         self.store.set_agent(name, caps=adapter.caps)
         return adapter
-
-    def _remember_prompt(self, name: str) -> None:
-        self.store.system_prompts[name] = texts.system_prompt(self.store.snapshot(), name)
 
     def _open(self, name: str, choice: C.Choice, session: Optional[C.SessionRef], cause: str) -> bool:
         self._opening.add(name)
@@ -884,6 +924,8 @@ class Engine:
         if adapter is not None:
             try:
                 adapter.stop()
+                if isinstance(adapter, OpenCodeAdapter) and self.store.snapshot().run.side_chat and not adapter.wait_stopped():
+                    raise AdapterError("The private OpenCode server is still stopping")
             except Exception as exc:
                 self._adapter_failed(name, exc, "stop")
                 return

@@ -17,11 +17,11 @@ something concrete.
   its own critic (`critic-<worker>`). A worker and its critic exchange nothing directly, and nothing names one worker
   to another.
 - Workers and critics have no labels. A worker's whole reply goes to the manager, or to the user in a user chat. A
-  critic's whole reply goes to the manager; it never sees the worker's report and answers PASS or FAIL per item,
+  critic's review goes to the manager; it never sees the worker's report and answers PASS or FAIL per requested item,
   ending with `Verdict: PASS` or `Verdict: FAIL`. The manager writes `<message to>`, `<question>`, `<pause>`,
-  `<rubric>` and a decision; untagged text goes to the user. `<silent/>` means nothing needs the user. A broken
+  `<rubric>` and a decision; untagged text goes to the user. A broken
   label goes back to its sender once, then on, marked as broken.
-- A reply with a `<question>` forwards nothing to workers or critics. With several questions, the answers go to the
+- During the day, a reply with a `<question>` forwards nothing to workers or critics. In night mode the manager records its choice and can assign work in the same reply. With several daytime questions, the answers go to the
   manager in one message once all are answered. Every pause has an open gate.
 - The manager splits a milestone into one task per worker, writes each task's rubric in its task board, and asks a
   worker's critic to check named files against it. A worker that needs an answer asks the manager in plain text and
@@ -38,7 +38,7 @@ something concrete.
   that, the manager, or for the manager the user) writes a handover. After a restart of Orch, a message in doubt is checked before it is sent
   again, so a resend after a restart is expected and is not a duplicate.
 - In a discussion or a terminal, the agent talks only with the user; what it writes to others then is not sent. When
-  the user applies the discussion, the agent writes the others what was agreed. Short reminders at the end of a message are Orch's.
+  the user applies the discussion, the manager sends affected agents their instructions, or the critic summarizes the agreement for the manager. Short reminders at the end of a message are Orch's.
 
 What you get. A digest of one stretch of the run: the exact facts Orch checked (these are true; do not recount them),
 every message in the stretch with its sender, recipient, times, status and an excerpt, every turn with its times and

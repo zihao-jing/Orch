@@ -65,6 +65,19 @@ class TestControls(RuntimeCase):
         self.assertFalse(self.incoming(W1, body="Discard instruction."))
         self.assertFalse(self.incoming(MANAGER, body="Do not forward."))
 
+    def test_applying_a_critic_discussion_sends_the_summary_to_the_manager(self):
+        self.cli(CRITIC).script("We can check the error rate.", "Check the error rate on the held-out set.")
+        self.start()
+        self.command(C.DiscussionStart, CRITIC)
+        self.chat(CRITIC, "Which check is missing?")
+        self.advance(2)
+        self.assertFalse(self.incoming(MANAGER, body="We can check"))
+        self.command(C.DiscussionApply, CRITIC)
+        self.advance(2)
+        self.advance(2)
+        self.assert_received_once(MANAGER, body="Check the error rate", key=C.TextKey.CRITIC_REPORT)
+        self.assertFalse(self.incoming(W1, body="Check the error rate"))
+
     def test_apply_supersedes_review_question_and_pause_without_approval(self):
         self.cli(MANAGER).script("<score>5</score><decision>ACCEPT</decision>", QUESTION + "<pause/>",
                                  "Use the outcome of the discussion.")
