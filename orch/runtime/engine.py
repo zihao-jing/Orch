@@ -570,6 +570,11 @@ class Engine:
         return happened
 
     def _engine_command(self, ev: C.UserCommand, snap: C.Snapshot):
+        if isinstance(ev, C.RemoveWaitingMessage):
+            m = snap.messages.get(ev.message_id)
+            if ev.agent not in snap.agents or not m or m.recipient != ev.agent or not m.removable:
+                return [C.CommandReply(ev.id, ok=False, data={"why": "This message can no longer be removed."})]
+            return [C.Drop(m.id, C.DropReason.USER_REMOVED), C.CommandReply(ev.id)]
         if isinstance(ev, C.CompactWorker):
             why = snap.compact_unavailable(ev.agent)
             if why:

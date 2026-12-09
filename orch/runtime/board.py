@@ -769,6 +769,10 @@ def _handler(board: Board, preview_host: str = ""):
                 api = u.path[5:]
                 if api == "state":
                     self.js(board.dashboard_state() if one("view") == "board" else board.state())
+                elif api == "team-status":
+                    path = board.run_dir / "status.md"
+                    text = _read(path) if not path.is_symlink() else ""
+                    self.js({"text": text} if text else {"error": "not found"}, 200 if text else 404)
                 elif api == "side-chat":
                     status, data = board.side_chat(one("agent"), one("limit"), one("opening"))
                     self.js(data, status)

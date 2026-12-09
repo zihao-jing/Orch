@@ -129,6 +129,7 @@ const T = {
     assert.strictEqual(t[1].rows.length, 2);
     assert.deepStrictEqual(t[1].rows[0][0], [{t: 'text', s: 'greets '}, {t: 'code', s: 'a|b'}]);
     assert.strictEqual(L.markdown('a | b is not a table')[0].t, 'p');
+    assert.strictEqual(L.preview('See [Truncation](</shared/report (final).md:93>)'), 'See Truncation');
     const o = L.markdown('> said\n---\n*it* x*y* [d](https://e.org) [x](javascript:1)');
     assert.deepStrictEqual(o.map(x => x.t), ['quote', 'hr', 'p']);
     assert.deepStrictEqual(o[2].lines[0].map(x => x.t), ['i', 'text', 'a', 'text']);
@@ -464,6 +465,15 @@ global.SC = {
     await click(byText($('dlg-a'), 'Close'));
     await click(fold);
     assert.ok(panel.hidden);
+    assignment.summary_requested = true;
+    assignment.line = 'Repair the parser and retain the final comparison.';
+    await refresh();
+    const updated = $('team').all().find(el => el.className.startsWith('agent status-row-') && el.textContent.includes('Worker 1'));
+    assert.ok(updated.textContent.includes(assignment.line));
+    assert.ok(!updated.textContent.includes('Preserve the last comparison in the report.'));
+    await click(updated.all().find(el => el.className.includes('agent-details-button')));
+    assert.ok($('dlg-b').textContent.includes('Fix the parser.'));
+    assert.ok($('dlg-b').textContent.includes('Preserve the last comparison in the report.'));
   },
   async messages({assert, $, pageText, created}) {
     const m = $('messages').textContent;                                 // UI-2
@@ -877,6 +887,8 @@ global.SC = {
     assert.ok(!fold(detail('mr'), 'Input').open && !fold(detail('mr'), 'Whole Output').open);
     const path = '/shared/full_6_cases/README (final).md';
     state.messages.mr.body = '**[README](file://' + path + ')** and [**report**](file:///shared/report.md)';
+    const citation = '/root/nas_work/baseab/deliverables/m2/data_inspection/report.md:93';
+    state.messages.mr.body += ' [Truncation](' + citation + ')';
     await refresh();
     const pathButton = box => box.querySelectorAll('button').find(b => b.textContent === path);
     const boldLinks = detail('mr').querySelectorAll('b').map(el => el.querySelector('button')).filter(Boolean);
@@ -884,7 +896,8 @@ global.SC = {
     await click(pathButton(detail('mr')));
     await click($('talkbtn'));
     await click(pathButton($('talklog')));
-    assert.deepStrictEqual(clipboard, [path, path]);
+    await click($('talklog').querySelectorAll('button').find(b => b.textContent === 'Truncation'));
+    assert.deepStrictEqual(clipboard, [path, path, citation]);
   },
   async restoredFilters({assert, $, byText, gets}) {
     assert.strictEqual(byText($('who'), 'Critic 1').attrs['aria-pressed'], 'false');

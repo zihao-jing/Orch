@@ -292,6 +292,8 @@ class TestSmoke(unittest.TestCase):
         self.assertTrue(same(Choice("codex", model="gpt-5.5"), "gpt-5.5-2026-01-01"))
         self.assertFalse(same(Choice("claude", model="opus"), "claude-sonnet-5-5"))
         self.assertFalse(same(Choice("qoder", model="ultimate"), "auto"))
+        self.assertTrue(same(Choice("qoder", model="GLM-5.3-Flash"), "gfmodel"))
+        self.assertFalse(same(Choice("qoder", model="GLM-5.3"), "gfmodel"))
 
 
 if __name__ == "__main__":

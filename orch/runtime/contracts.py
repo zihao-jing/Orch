@@ -218,6 +218,7 @@ class DropReason(_Str):
     WORKER_CLOSED = "worker_closed"  # late result or message of a closed worker (WRK-4, 5)
     REPLACED = "replaced"  # the handover instruction replaces it (SES-6)
     MERGED = "merged"  # an outdated intermediate reply after a restart (REC-7)
+    USER_REMOVED = "user_removed"
     NOT_NEEDED = "not_needed"  # engine: a held WakeWorker whose jobs all got woke meanwhile
 
 
@@ -708,6 +709,11 @@ class Message:
     @property
     def key(self) -> Optional[TextKey]:
         return self.text.key if self.text else None
+
+    @property
+    def removable(self) -> bool:
+        return (self.status == MessageStatus.WAITING and self.drop is None and not self.attempts
+                and not self.sent_at and not self.delivered_at and not self.taken_at)
 
     @property
     def sendable(self) -> bool:
@@ -1537,6 +1543,11 @@ class Chat(UserCommand):
 @dataclass(frozen=True)
 class CriticTell(Chat):
     """CLI dispatch from the run's critic to an open worker."""
+
+
+@dataclass(frozen=True)
+class RemoveWaitingMessage(UserCommand):
+    message_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -2416,6 +2427,7 @@ def _load(tp: Any, v: Any) -> Any:
 # GET  /api/events                             server-sent: `state` {"rev"}, `live` {"agent", "n", "at", "k", "s"};
 #                                              n: the line's index, so after a reconnect the page asks /api/live from n+1
 # GET  /api/golden | /api/audit_notes          {"text", "digest", "path"}
+# GET  /api/team-status                         {"text"}: the current run's status.md
 # GET  /api/checklist?milestone=ID            a Checklist: that milestone's, done ones too, as on disk now
 # GET  /api/audit                              {"report", "running"}: report = the reply part of the newest audit, redacted
 # GET  /api/runs                               {"runs": [{"id", "project", "status", "started", "old": bool}]}
@@ -2463,7 +2475,11 @@ def public_state(snap: Snapshot, *, dashboard: bool = False) -> Dict[str, Any]:
         p.pop("session_key")
         p.pop("route_digest")
         p["queued_model"] = a.queued_model.public() if a.queued_model else None
-        p["waiting"] = len(snap.waiting_for(aid))
+        waiting = snap.waiting_for(aid)
+        p["waiting"] = len(waiting)
+        p["removable_messages"] = [{"id": m.id, "seq": m.seq, "sender": m.sender,
+                                    "preview": m.body[:200] or str(m.key or "")}
+                                   for m in sorted(waiting, key=lambda m: m.seq) if m.removable]
         p["compacted_at"] = a.session.compacted_at if a.session else 0.0
         p["compact_unavailable"] = snap.compact_unavailable(aid)
         p["can_retry"] = snap.can_retry(aid)

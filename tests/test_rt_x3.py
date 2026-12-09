@@ -228,6 +228,7 @@ class TestStart(Base):
         self.assertEqual(s["model"]["id"], "m1")
         self.assertEqual(s["model"]["providerID"], "p")
         self.assertIn({"action": "shell", "resource": "*nohup*", "effect": "deny"}, s["permissions"])
+        self.assertIn({"action": "question", "resource": "*", "effect": "deny"}, s["permissions"])
         self.assertEqual(proc.stream, "ses_1")
         self.assertTrue((Path(self.tmp) / "cli" / "worker-1" / "server.json").exists())
         mode = (Path(self.tmp) / "cli" / "worker-1" / "password").stat().st_mode & 0o777
@@ -303,7 +304,7 @@ class TestMessages(Base):
         a.send(message_id, "Reply OK.")
         a._call.assert_called_once_with("POST", "/session/ses_1/prompt_async", {
             "messageID": "msg_" + message_id, "model": {"providerID": "p", "modelID": "m1"},
-            "parts": [{"type": "text", "text": "Reply OK."}],
+            "parts": [{"type": "text", "text": "Reply OK."}], "tools": {"question": False},
         })
         a._call.return_value = (200, [
             {"info": {"id": "msg_" + message_id, "role": "user", "time": {"created": 1000}}, "parts": []},
@@ -316,6 +317,28 @@ class TestMessages(Base):
         self.assertEqual([e.model for e in self.of(events, ModelReported)], ["p/m1"])
         self.assertEqual([e.text for e in self.of(events, TurnEnded)], ["OK"])
         a._reset_reading(self.of(events, TurnEnded)[0].pos)
+        self.assertEqual(a._process(a._records(a._since())), [])
+
+    def test_idle_after_failed_tool_hands_off_once(self):
+        a = self.adapter()
+        a.legacy, a.sid = True, "ses_1"
+        user = {"info": {"id": "msg_x0123456789ab", "role": "user", "time": {"created": 1000}}, "parts": []}
+        assistant = {"info": {"id": "step", "role": "assistant", "modelID": "m1", "providerID": "p",
+                              "time": {"created": 1010, "completed": 1020}, "finish": "tool-calls"},
+                     "parts": [{"type": "tool", "tool": "question", "state": {"status": "error", "input": {
+                         "questions": [{"question": "Which cases should I use?"}]}}}]}
+        rows = [user, assistant]
+        a._call = Mock(side_effect=[(200, rows), (200, {"ses_1": {"type": "busy"}})])
+        self.assertFalse(self.of(a._process(a._records(0)), TurnEnded))
+        later = {"info": {**assistant["info"], "id": "next"}}
+        a._call.side_effect = [(200, rows), (200, {}), (200, [later])]
+        self.assertFalse(self.of(a._process(a._records(0)), TurnEnded))
+        a._call.side_effect = [(200, rows), (200, {}), (200, [assistant])]
+        end, = self.of(a._process(a._records(0)), TurnEnded)
+        self.assertEqual(end.status, TurnStatus.OK)
+        self.assertIn("Which cases should I use?", end.text)
+        a._reset_reading(end.pos)
+        a._call.side_effect = [(200, rows)]
         self.assertEqual(a._process(a._records(a._since())), [])
 
     def test_MSG_6_receipt_at_post_and_client_chosen_id_with_system_prompt_once(self):

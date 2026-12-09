@@ -12,7 +12,7 @@
   const DROP = {
     answered_gates: "replaced by your answers", draft_ended: "draft dropped", silent: "kept here only",
     rejected: "no such worker", worker_closed: "worker is closed", replaced: "replaced", merged: "merged into a later one",
-    not_needed: "no longer needed",
+    not_needed: "no longer needed", user_removed: "removed by you",
   };
   const GATE_KIND = {
     question: "Question", pause: "Paused", plan: "Plan to approve", milestone: "Milestone to approve",
@@ -330,7 +330,9 @@
   // A file link displays its destination verbatim after file://. Parenthesized filename parts are common.
   const fileLink = /\[[^\]]*\]\(file:\/\/((?:[^()\n]|\([^()\n]*\))+)\)/g;
   const inline = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![*\w])\*[^*\s](?:[^*]*[^*\s])?\*(?![*\w]))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/;
-  const inlineTokens = new RegExp(inline.source + "|" + fileLink.source, "g");
+  const reportLink = /\[Full report\]\(<rounds\/(r\d+)\/(t\d+-[\w-]+)\.output\.md>\)/;
+  const localLink = /\[(?<label>[^\]\n]+)\]\((?:<(?<quoted>\/(?!\/)[^<>\n]+)>|(?<path>\/(?!\/)(?:[^()\s<>]|\([^()\s<>]*\))+))\)/g;
+  const inlineTokens = new RegExp([inline.source, fileLink.source, reportLink.source, localLink.source].join("|"), "g");
   function spans(line) {
     const out = [];
     let i = 0;
@@ -340,9 +342,12 @@
       if (m[1]) out.push({ t: "code", s: tok.slice(1, -1) });
       else if (m[2]) out.push({ t: "b", children: spans(tok.slice(2, -2)) });
       else if (m[3]) out.push({ t: "i", children: spans(tok.slice(1, -1)) });
+      else if (m[8]) out.push({ t: "report", turn: m[8] + "-" + m[9] });
       else {
         const boldLabel = /^\[\*\*[^*]+\*\*\]/.test(tok);
-        const link = m[7] ? { t: "path", s: m[7] }
+        const { label, quoted, path } = m.groups;
+        const link = label ? { t: "path", s: boldLabel ? label.slice(2, -2) : label, path: quoted || path }
+          : m[7] ? { t: "path", s: m[7] }
           : { t: "a", s: boldLabel ? m[5].slice(2, -2) : m[5], href: m[6] };
         out.push(boldLabel ? { t: "b", children: [link] } : link);
       }
@@ -401,8 +406,8 @@
         out.push({ t: "table", head: head.map(spans), align: head.map((_, k) => align[k] || ""), rows: rows });
         continue;
       }
-      const hm = l.match(/^#{1,4}\s+(.*)/);
-      if (hm) { out.push({ t: "h", c: spans(hm[1]) }); i++; continue; }
+      const hm = l.match(/^(#{1,6})\s+(.*)/);
+      if (hm) { out.push({ t: "h", level: hm[1].length, c: spans(hm[2]) }); i++; continue; }
       if (LI.test(l)) {
         const ordered = /^\s*\d/.test(l), items = [];
         while (i < L.length && LI.test(L[i])) items.push(spans(L[i++].match(LI)[2]));
@@ -410,7 +415,7 @@
       }
       if (!l.trim()) { i++; continue; }
       const p = [];
-      while (i < L.length && L[i].trim() && !/^\s*```/.test(L[i]) && !/^#{1,4}\s/.test(L[i]) && !LI.test(L[i]) &&
+      while (i < L.length && L[i].trim() && !/^\s*```/.test(L[i]) && !/^#{1,6}\s/.test(L[i]) && !LI.test(L[i]) &&
         !isTableStart(L, i) && !/^\s*>/.test(L[i]) && !/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(L[i])) p.push(L[i++]);
       out.push({ t: "p", lines: p.map(spans) });
     }
@@ -422,7 +427,7 @@
     const s = String(text || "").split("\n")
       .filter(l => !/^\s*```/.test(l) && !TABLE_SEP.test(l) && !/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l))
       .map(l => l.replace(/^\s*(#{1,6}|>)\s*/, "").replace(/^\s*\|(.*?)\|?\s*$/, (_, r) => r.split("|").map(c => c.trim()).join(" · ")))
-      .join(" ").replace(fileLink, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1")
+      .join(" ").replace(fileLink, "$1").replace(localLink, "$<label>").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1")
       .replace(/\s+/g, " ").trim();
     return s.length > (n || 140) ? s.slice(0, n || 140) + "…" : s;
   }

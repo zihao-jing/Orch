@@ -72,8 +72,9 @@
   // the text of a user or an agent as small Markdown, built as nodes
   function spanNodes(list) {
     return list.map(s => s.t === "code" ? h("code", {}, s.s) : (s.t === "b" || s.t === "i") ? h(s.t, {}, spanNodes(s.children))
-      : s.t === "path" ? h("button", { type: "button", class: "link file-path", title: "Copy path",
-        "aria-label": "Copy path " + s.s, on: { click: () => copyPath(s.s) } }, s.s)
+      : s.t === "report" ? h("button", { type: "button", class: "link", on: { click: () => showFullReport(s.turn) } }, "Full report")
+      : s.t === "path" ? h("button", { type: "button", class: "link file-path", title: "Copy path " + (s.path || s.s),
+        "aria-label": "Copy path " + s.s + (s.path ? " (" + s.path + ")" : ""), on: { click: () => copyPath(s.path || s.s) } }, s.s)
       : s.t === "a" ? h("a", { href: s.href, target: "_blank", rel: "noopener noreferrer" }, s.s) : s.s);
   }
   async function copyPath(path) {
@@ -95,17 +96,17 @@
       toast("Path copied");
     } catch (e) { toast("Could not copy the path."); }
   }
-  function md(text) {
+  function md(text, documentHeadings = false) {
     const box = h("div", { class: "md" });
-    mdInto(box, L.markdown(text));
+    mdInto(box, L.markdown(text), documentHeadings);
     return box;
   }
-  function mdInto(box, blocks) {
+  function mdInto(box, blocks, documentHeadings) {
     blocks.forEach(b => {
       if (b.t === "code") box.append(h("pre", {}, b.s));
       else if (b.t === "hr") box.append(h("hr"));
-      else if (b.t === "quote") { const q = h("blockquote"); mdInto(q, b.blocks); box.append(q); }
-      else if (b.t === "h") box.append(h("h4", {}, spanNodes(b.c)));
+      else if (b.t === "quote") { const q = h("blockquote"); mdInto(q, b.blocks, documentHeadings); box.append(q); }
+      else if (b.t === "h") box.append(h(documentHeadings ? "h" + b.level : "h4", {}, spanNodes(b.c)));
       else if (b.t === "ul" || b.t === "ol") box.append(h(b.t, {}, b.items.map(i => h("li", {}, spanNodes(i)))));
       else if (b.t === "table") {
         const cell = (tag, c, k) => h(tag, b.align[k] ? { style: "text-align:" + b.align[k] } : {}, spanNodes(c));
@@ -367,7 +368,7 @@
   function render() {
     if (!S) return;
     $("oldnote").hidden = true;
-    ["header-actions", "message-filters", "resources", "changems", "addworker", "notices"].forEach(id => { $(id).hidden = false; });
+    ["header-actions", "message-filters", "resources", "changems", "teamstatus", "addworker", "notices"].forEach(id => { $(id).hidden = false; });
     syncWriting();
     renderHeader(); renderNotices(); renderNeeds(); renderTeam(); renderProgress(); renderMessages();
     renderTalk(); renderSide();
@@ -629,6 +630,12 @@
     if (a.waiting) {
       const why = (a.holds || []).map(x => ({ terminal: "a terminal is open", "switch": "model is being switched", turn: "it is writing", send_failed: "sending failed", stopped: "stopped by you" }[x])).filter(Boolean);
       body.append(h("div", { class: "agent-line" }, a.waiting + " message(s) waiting", why.length ? " · " + why.join(", ") : ""));
+    }
+    if (!old) for (const m of a.removable_messages || []) {
+      body.append(h("div", { class: "agent-line" },
+        h("span", {}, "#" + m.seq + " from " + nm(m.sender) + " · " + m.preview),
+        h("button", { type: "button", class: "link", "aria-label": "Remove waiting message " + m.seq,
+          on: { click: act("RemoveWaitingMessage", { agent: a.id, message_id: m.id }) } }, "Remove")));
     }
     const jobKey = "jobs:" + a.id, shownJobs = L.latest(jobs, listLimit(jobKey));
     shownJobs.rows.forEach(j => body.append(h("div", { class: "job-detail" },
@@ -1847,7 +1854,7 @@
         render(); loadTimeline();
       } } }, "Back to the current run"));
     $("needs").hidden = true;
-    ["header-actions", "message-filters", "resources", "changems", "addworker", "teamcards", "notices", "message-pages"].forEach(id => { $(id).hidden = true; });
+    ["header-actions", "message-filters", "resources", "changems", "teamstatus", "addworker", "teamcards", "notices", "message-pages"].forEach(id => { $(id).hidden = true; });
     $("title").textContent = r.project || "Earlier run";
     $("runstate").textContent = "Read only";
     const snapshotAgents = j.agents && !Array.isArray(j.agents);
@@ -1949,6 +1956,11 @@
     $("updatebtn").addEventListener("click", updateOrch);
     $("runsbtn").addEventListener("click", runs);
     $("addworker").addEventListener("click", addWorker);
+    $("teamstatus").addEventListener("click", () => $("status-panel").open ? $("status-panel").close() : openStatusBoard());
+    $("status-close").addEventListener("click", () => $("status-panel").close());
+    $("status-panel").addEventListener("keydown", e => {
+      if (e.key === "Escape") { e.preventDefault(); $("status-panel").close(); }
+    });
     $("teamcards").addEventListener("click", toggleTeamCards);
     $("trash").addEventListener("click", () => {
       const box = h("div");
@@ -1981,6 +1993,40 @@
     }, 15000);
     setInterval(loadState, 20000);
     window.addEventListener("online", () => { connect(); loadState(); });
+  }
+
+  async function showFullReport(turn) {
+    try {
+      const data = await getJson("api/turn?id=" + encodeURIComponent(turn));
+      modal("Full report", md(data.output || ""), [{ label: "Close", value: "" }]);
+    } catch (e) { toast("Could not load the full report."); }
+  }
+
+  function openStatusBoard() {
+    const panel = $("status-panel"), content = $("status-content"), notice = $("status-notice");
+    const button = $("teamstatus");
+    let closed = false, timer;
+    panel.show();
+    button.setAttribute("aria-expanded", "true");
+    panel.addEventListener("close", () => {
+      closed = true;
+      clearTimeout(timer);
+      button.setAttribute("aria-expanded", "false");
+      button.focus();
+    }, { once: true });
+    if (!content.childElementCount) notice.textContent = "Loading…";
+    async function refresh() {
+      try {
+        const { text } = await getJson("api/team-status");
+        if (closed) return;
+        paint(content, text, () => md(text.replace(/^# Team status\s*\n/, ""), true));
+        notice.textContent = "";
+      } catch (e) {
+        if (!closed) notice.textContent = "Could not load the team status. Retrying…";
+      }
+      if (!closed) timer = setTimeout(refresh, 5000);
+    }
+    refresh();
   }
 
   wire();

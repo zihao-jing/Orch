@@ -104,6 +104,27 @@ class TestControls(RuntimeCase):
         self.assert_received_once(MANAGER, key=C.TextKey.DISCUSSION_APPLY)
         self.assertFalse(self.incoming(MANAGER, key=C.TextKey.GATE_ANSWERS))
 
+    def test_remove_only_selected_unsent_message(self):
+        self.start()
+        self.chat(W1, "Establish session.")
+        self.advance(2)
+        self.command(C.TerminalOpen, W1)
+        self.cli(MANAGER).script(tell(W1, "Discard this.") + QUIET, tell(W1, "Keep this.") + QUIET)
+        self.assign("First assignment.")
+        self.assign("Second assignment.")
+        discard, keep = sorted(self.state.waiting_for(W1), key=lambda m: m.seq)
+        rows = self.engine.dashboard_state()["agents"][W1]["removable_messages"]
+        self.assertEqual([m["id"] for m in rows], [discard.id, keep.id])
+        self.assertFalse(self.command(C.RemoveWaitingMessage, MANAGER, message_id=discard.id)["ok"])
+        self.assertTrue(self.command(C.RemoveWaitingMessage, W1, message_id=discard.id)["ok"])
+        self.assertEqual(self.state.messages[discard.id].drop, C.DropReason.USER_REMOVED)
+        self.assertEqual([m.id for m in self.state.waiting_for(W1)], [keep.id])
+        self.command(C.TerminalTakeBack, W1)
+        self.assertFalse(self.command(C.RemoveWaitingMessage, W1, message_id=keep.id)["ok"])
+        self.advance(2)
+        self.assert_received_once(W1, body="Keep this.")
+        self.assertFalse(self.incoming(W1, body="Discard this."))
+
     def test_S14_TERM_4_TERM_6_terminal_holds_input_until_take_back(self):
         self.start()
         self.chat(W1, "Establish session.")

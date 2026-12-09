@@ -430,7 +430,8 @@ class OpenCodeAdapter(BaseAdapter):
                 return result["id"]
             raise _fail(status, result, "create session")
         body: Dict[str, Any] = {"location": {"directory": spec.cwd}, "title": f"orch {spec.agent}",
-                                "permissions": DENY + _tool_rules(spec.choice.options or {})}
+                                "permissions": DENY + _tool_rules(spec.choice.options or {}) +
+                                               [{"action": "question", "resource": "*", "effect": "deny"}]}
         if spec.choice.model:
             body["model"] = self._model_body(spec.choice)
         if agent:
@@ -543,7 +544,8 @@ class OpenCodeAdapter(BaseAdapter):
                 text = f"<system_instructions>\n{system}\n</system_instructions>\n\n{text}"
         if self.legacy:
             model = self._read_info().get("model") or {}
-            body = {"messageID": "msg_" + message_id, "parts": [{"type": "text", "text": text}]}
+            body = {"messageID": "msg_" + message_id, "parts": [{"type": "text", "text": text}],
+                    "tools": {"question": False}}
             if model.get("id"):
                 body["model"] = {"providerID": model["providerID"], "modelID": model["id"]}
             if model.get("variant"):
@@ -734,7 +736,42 @@ class OpenCodeAdapter(BaseAdapter):
                 error = {"type": err.get("name"), **(err.get("data") or {})} if err else None
                 records.append({"id": info["id"] + "-idle", "time": {"created": completed}, "type": "idle",
                                 "outcome": "failed" if err else "completed", "error": error})
+        # Release OpenCode can go idle after a tool error without writing a final assistant step.
+        if rows and records and records[-1]["type"] == "assistant":
+            idle = self._legacy_failed_tool_idle(rows[-1], since)
+            if idle:
+                records.append(idle)
         return sorted((r for r in records if _created(r) >= since), key=_created)
+
+    def _legacy_failed_tool_idle(self, row: Dict[str, Any], since: int) -> Optional[Dict[str, Any]]:
+        info = row["info"]
+        completed = info["time"].get("completed")
+        if (info.get("finish") != "tool-calls" or not completed or completed <= since
+                or self.clock.now() - completed / 1000 < 2):
+            return None
+        tools = [part for part in row["parts"] if part.get("type") == "tool"]
+        failed = [part for part in tools if part["state"]["status"] == "error"]
+        if not failed or any(part["state"]["status"] not in ("error", "completed") for part in tools):
+            return None
+        status, sessions = self._call("GET", "/session/status")
+        if status != 200 or not isinstance(sessions, dict):
+            return None
+        if self.sid in sessions and sessions[self.sid].get("type") != "idle":
+            return None
+        # A successful follow-up could have finished between the transcript and status reads.
+        status, tail = self._call("GET", f"/session/{self.sid}/message?limit=1")
+        if status != 200 or not isinstance(tail, list) or tail != [row]:
+            return None
+        report = ["OpenCode stopped after a failed tool call: " + ", ".join(part["tool"] for part in failed) + "."]
+        for part in failed:
+            if part["tool"] == "question":
+                payload = part["state"].get("input")
+                questions = payload.get("questions") if isinstance(payload, dict) else None
+                for question in questions if isinstance(questions, list) else []:
+                    if isinstance(question, dict) and isinstance(question.get("question"), str):
+                        report.append(question["question"])
+        return {"id": info["id"] + "-idle", "time": {"created": completed}, "type": "idle",
+                "handoff": "\n".join(report)}
 
     def _record(self, rec: Dict[str, Any]) -> List[Tuple[type, str, Dict[str, Any]]]:
         """The events one record gives; updates the reading state."""
@@ -860,7 +897,8 @@ class OpenCodeAdapter(BaseAdapter):
             return []
         self._open = False
         outcome, err = rec.get("outcome"), rec.get("error")
-        kw: Dict[str, Any] = {"text": "\n\n".join(self._texts.values()), "session_id": self.sid}
+        kw: Dict[str, Any] = {"text": rec.get("handoff") or "\n\n".join(self._texts.values()),
+                              "session_id": self.sid}
         if outcome == "interrupted":  # nobody here interrupts: a terminal, inactivity or a newer prompt did
             kw.update(status=TurnStatus.ERROR, error=ErrorClass.TRANSIENT, detail="turn interrupted")
         elif outcome == "failed" or err:
@@ -927,7 +965,7 @@ class OpenCodeAdapter(BaseAdapter):
             if questions_supported:
                 self._call("POST", f"/api/session/{sid}/question/{qid}/reject")
             else:
-                msg = quote("Nobody is here to answer questions: decide on your own")
+                msg = quote("Ask your question in your final plain-text reply and end your turn.")
                 self._call("DELETE", f"/api/session/{sid}/form/{qid}?message={msg}")
 
     def _answer_legacy_requests(self) -> None:

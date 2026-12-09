@@ -314,6 +314,9 @@ def same_model(choice: Choice, reported: str) -> bool:
         return True
     if choice.backend == "agy":
         return bool(choice.effort) and got == f"{want}-{choice.effort.lower()}"
+    if choice.backend == "qoder":
+        # Qoder's model selector labels its stream ID "gfmodel" as GLM-5.3-Flash.
+        return want == "glm-5.3-flash" and got == "gfmodel"
     if choice.backend == "opencode":
         full = f"{choice.provider.lower()}/{want}" if choice.provider else want
         return got == full or full.endswith("/" + got)

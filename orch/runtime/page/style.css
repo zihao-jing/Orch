@@ -429,3 +429,14 @@ dialog .acts { justify-content: flex-end; margin-top: 12px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; }
 }
+
+.team-card .section-head { gap: 5px; }
+#status-panel { position: fixed; inset: 12vh auto auto 5vw; z-index: 24; margin: 0; width: min(76ch, 90vw); max-height: 78vh; max-height: 78dvh; padding: 0; font-size: 14px; line-height: 1.65; }
+#status-panel[open] { display: flex; flex-direction: column; overflow: hidden; }
+#status-panel .section-head { flex: none; background: var(--panel); padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--line); }
+#status-heading { font-size: 20px; }
+#status-content { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 8px 20px 18px; }
+#status-content h2 { margin: 18px 0 6px; border-top: 1px solid var(--line); padding-top: 12px; }
+#status-content li { margin-block: 5px; }
+#status-notice { margin: 10px 20px; }
+#status-notice:empty { display: none; }

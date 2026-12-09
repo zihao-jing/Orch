@@ -32,7 +32,7 @@
      <div id="progress"></div>
     </section>
     <aside class="card team-card" aria-labelledby="team-h">
-     <div class="section-head"><h2 id="team-h">Team</h2><span class="grow"></span><button class="link" type="button" id="teamcards" aria-controls="team">Expand all</button><button class="link" type="button" id="addworker">Add agent</button>
+     <div class="section-head"><h2 id="team-h">Team</h2><button class="link" type="button" id="teamstatus" aria-haspopup="dialog" aria-controls="status-panel" aria-expanded="false" title="Open the team status board">Status</button><span class="grow"></span><button class="link" type="button" id="teamcards" aria-controls="team">Expand all</button><button class="link" type="button" id="addworker">Add agent</button>
       <button class="icon fold" type="button" id="teamfold" aria-controls="team" aria-expanded="true">›</button></div>
      <div id="team" class="team"></div>
      <button type="button" class="link" id="trash">Trash</button>
@@ -77,6 +77,11 @@
  </div>
 </div>
 
+<dialog id="status-panel" aria-labelledby="status-heading">
+ <div class="section-head"><h2 id="status-heading">Team status</h2><button type="button" id="status-close">Close</button></div>
+ <p id="status-notice" role="status"></p>
+ <div id="status-content" role="region" aria-labelledby="status-heading" tabindex="0"></div>
+</dialog>
 <dialog id="dlg" aria-labelledby="dlg-h"><h3 id="dlg-h"></h3><div id="dlg-b"></div><div class="acts" id="dlg-a"></div></dialog>
 <dialog id="dlg2" aria-labelledby="dlg-h2"><h3 id="dlg-h2"></h3><div id="dlg-b2"></div><div class="acts" id="dlg-a2"></div></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
