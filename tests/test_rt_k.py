@@ -804,7 +804,7 @@ global.SC = {
     await click(byText($('audit'), 'Save'));
     assert.deepStrictEqual([lastPost().type, lastPost().text, lastPost().base], ['AuditNotes', 'new notes', 'n1']);
   },
-  async messageDetail({assert, $, gets, refresh, getState, settle}) {
+  async messageDetail({assert, $, gets, refresh, getState, settle, click, clipboard}) {
     const detail = id => $('messages').all().find(e => e.dataset.message === id);
     const open = async node => { assert.ok(node); node.open = true; node.fire('toggle'); await settle(); };
     const fold = (row, label) => row.all().find(e => e.tagName === 'DETAILS' && e.children[0].textContent === label);
@@ -829,6 +829,21 @@ global.SC = {
     await refresh();
     assert.ok(detail('mr').open && fold(detail('mr'), "Whole Output").open);
     assert.strictEqual(gets.filter(u => u.startsWith('api/turn')).length, 1);
+    await click($('messages-fold-all'));
+    assert.ok($('messages').querySelectorAll('details').every(section => !section.open));
+    state.messages.mr.status = 'answered';
+    await refresh();
+    assert.ok(!detail('mr').open);
+    await open(detail('mr'));
+    assert.ok(!fold(detail('mr'), 'Input').open && !fold(detail('mr'), 'Whole Output').open);
+    const path = '/shared/full_6_cases/README (final).md';
+    state.messages.mr.body = '[README](file://' + path + ')';
+    await refresh();
+    const pathButton = box => box.querySelectorAll('button').find(b => b.textContent === path);
+    await click(pathButton(detail('mr')));
+    await click($('talkbtn'));
+    await click(pathButton($('talklog')));
+    assert.deepStrictEqual(clipboard, [path, path]);
   },
   async restoredFilters({assert, $, byText, gets}) {
     assert.strictEqual(byText($('who'), 'Critic').attrs['aria-pressed'], 'false');

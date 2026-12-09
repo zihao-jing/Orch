@@ -72,7 +72,28 @@
   // the text of a user or an agent as small Markdown, built as nodes
   function spanNodes(list) {
     return list.map(s => s.t === "code" ? h("code", {}, s.s) : s.t === "b" ? h("b", {}, s.s) : s.t === "i" ? h("i", {}, s.s)
+      : s.t === "path" ? h("button", { type: "button", class: "link file-path", title: "Copy path",
+        "aria-label": "Copy path " + s.s, on: { click: () => copyPath(s.s) } }, s.s)
       : s.t === "a" ? h("a", { href: s.href, target: "_blank", rel: "noopener noreferrer" }, s.s) : s.s);
+  }
+  async function copyPath(path) {
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(path);
+      else {
+        // HTTP dashboards can lack the Clipboard API. Copy from a temporary selection on click.
+        const field = h("textarea", { value: path, readonly: true, style: "position:fixed;opacity:0" });
+        const focused = document.activeElement;
+        document.body.append(field);
+        try {
+          field.select();
+          if (!document.execCommand("copy")) throw new Error("Copy failed");
+        } finally {
+          field.remove();
+          focused?.focus({ preventScroll: true });
+        }
+      }
+      toast("Path copied");
+    } catch (e) { toast("Could not copy the path."); }
   }
   function md(text) {
     const box = h("div", { class: "md" });
@@ -1281,23 +1302,26 @@
   }
 
   function wireFilters() {
+    $("messages-fold-all").addEventListener("click", () => {
+      openMsgs.clear();
+      openDeliveries.clear();
+      for (const key of openFolds) {
+        if (!key.startsWith("audit:")) openFolds.delete(key);
+      }
+      for (const reply of writing.values()) {
+        reply.timelineView.open = false;
+        if (reply.timelineView.inputSection) reply.timelineView.inputSection.open = false;
+      }
+      for (const section of $("messages").querySelectorAll("details")) section.open = false;
+    });
     const options = [["orch-notes", "orch-message-notes"], ["show-discussions", "orch-message-discussions"]];
-    const toggle = $("message-types-all");
-    const allOn = () => options.every(([id]) => $(id).checked);
-    const syncToggle = () => { toggle.textContent = allOn() ? "Deselect all" : "Select all"; };
     for (const [id, key] of options) {
       $(id).checked = store.get(key) !== "0";
       $(id).addEventListener("change", e => {
         store.set(key, e.target.checked ? "1" : "0");
-        syncToggle(); resetTimeline();
+        resetTimeline();
       });
     }
-    syncToggle();
-    toggle.addEventListener("click", () => {
-      const on = !allOn();
-      for (const [id, key] of options) { $(id).checked = on; store.set(key, on ? "1" : "0"); }
-      syncToggle(); resetTimeline();
-    });
     $("msearch").value = store.get("orch-message-search") || "";
     let timer = 0;
     $("msearch").addEventListener("input", () => {

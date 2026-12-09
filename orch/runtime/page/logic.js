@@ -326,16 +326,18 @@
 
   // a small Markdown reading into plain data: blocks of {t:"p"|"ul"|"ol"|"code"|"h", ...}; spans of {t, s}
   // The page turns it into DOM nodes with textContent, never into HTML.
+  // A file link displays its destination verbatim after file://. Parenthesized filename parts are common.
+  const fileLink = /\[[^\]]*\]\(file:\/\/((?:[^()\n]|\([^()\n]*\))+)\)/g;
+  const inline = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![*\w])\*[^*\s](?:[^*]*[^*\s])?\*(?![*\w]))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/;
+  const inlineTokens = new RegExp(inline.source + "|" + fileLink.source, "g");
   function spans(line) {
     const out = [];
-    // `code`, **bold**, *italic* and [text](a web address); a link to anything else stays text
-    const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![*\w])\*[^*\s](?:[^*]*[^*\s])?\*(?![*\w]))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
-    let i = 0, m;
-    while ((m = re.exec(line))) {
+    let i = 0;
+    for (const m of line.matchAll(inlineTokens)) {
       if (m.index > i) out.push({ t: "text", s: line.slice(i, m.index) });
       const tok = m[0];
       out.push(m[1] ? { t: "code", s: tok.slice(1, -1) } : m[2] ? { t: "b", s: tok.slice(2, -2) }
-        : m[3] ? { t: "i", s: tok.slice(1, -1) } : { t: "a", s: m[5], href: m[6] });
+        : m[3] ? { t: "i", s: tok.slice(1, -1) } : m[7] ? { t: "path", s: m[7] } : { t: "a", s: m[5], href: m[6] });
       i = m.index + tok.length;
     }
     if (i < line.length) out.push({ t: "text", s: line.slice(i) });
@@ -412,7 +414,7 @@
     const s = String(text || "").split("\n")
       .filter(l => !/^\s*```/.test(l) && !TABLE_SEP.test(l) && !/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l))
       .map(l => l.replace(/^\s*(#{1,6}|>)\s*/, "").replace(/^\s*\|(.*?)\|?\s*$/, (_, r) => r.split("|").map(c => c.trim()).join(" · ")))
-      .join(" ").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1")
+      .join(" ").replace(fileLink, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1")
       .replace(/\s+/g, " ").trim();
     return s.length > (n || 140) ? s.slice(0, n || 140) + "…" : s;
   }

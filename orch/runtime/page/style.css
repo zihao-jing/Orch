@@ -154,6 +154,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
 .md blockquote { margin: 6px 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--line); color: var(--ink2); }
 .md a { color: var(--link); }
+.md .file-path { display: inline; max-width: 100%; font: inherit; text-align: start; overflow-wrap: anywhere; white-space: normal; }
 .md .table-wrap { overflow-x: auto; margin: 6px 0 10px; }
 .md table { border-collapse: collapse; font-size: 12.5px; min-width: 50%; }
 .md th, .md td { padding: 5px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
