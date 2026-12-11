@@ -567,9 +567,15 @@ global.SC = {
     assert.ok($('lost').hidden, 'a reconnect that works in time shows nothing');
   },
   async header({assert, $, byText, click, lastPost, posts, getState, setReply}) {
+    await click($('mutebtn'));
+    assert.ok($('dlg').open);
+    assert.ok($('dlg-b').all().some(e => e.attrs['aria-label'] === 'Sound for Worker 1'));
+    await click(byText($('dlg-a'), 'Cancel'));
+    assert.strictEqual(posts.length, 0, 'sound preferences do not send backend commands');
     setReply(() => ({ok:true, confirmed:{run:getState().run.id, at:getState().now + 1, night:true}}));
     await click($('nightbtn')); assert.deepStrictEqual([lastPost().type, lastPost().on], ['SetNight', true]);
     assert.strictEqual($('nightbtn').attrs['aria-pressed'], 'true');
+    assert.ok($('mutebtn').title.includes('Muted'));
     setReply(() => ({ok:true}));
     await click($('addworker')); assert.ok($('dlg').open);   // the model to start it on
     await click(byText($('dlg-a'), 'Add agents')); assert.strictEqual(lastPost().type, 'WorkerAdd');
