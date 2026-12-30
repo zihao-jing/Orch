@@ -153,7 +153,7 @@ _JSONC_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
 
 _PROBE_CACHE_LOCK = threading.Lock()
 _VERSION_CACHE: Dict[Tuple[str, str], Tuple[float, str]] = {}
-_CLI_MODELS_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[ModelInfo]]] = {}
+_CLI_MODELS_CACHE: Dict[Tuple[str, str, str, bool], Tuple[float, List[ModelInfo]]] = {}
 _CACHE_TTL_S = 300.0
 _DAILY_CACHE_TTL_S = 300.0
 _DAILY_COLD_WAIT_S = 1.0
@@ -1098,11 +1098,16 @@ def _discover_models_for_backend(
 
     elif backend == "qoder" and probe_cli and binary_path:
         runner = run_fn or _default_run_cmd
-        rc, out = runner([binary_path, "--list-models"], 3.0)
+        rc, out = runner([binary_path, "--list-models"], 8.0)
         if rc == 0 and out:
             for line in out.splitlines():
                 tok = line.strip()
-                if tok and " " not in tok and not tok.startswith(("Error", "Warning", "-")):
+                if (
+                    tok
+                    and " " not in tok
+                    and tok.upper() not in {"MODEL", "MODELS", "NAME"}
+                    and not tok.startswith(("Error", "Warning", "-"))
+                ):
                     add_model(tok, provider=default_provider, label=tok)
 
     # Always supplement with well-known default models for installed harnesses so zero-YAML works out of the box.
@@ -1150,14 +1155,17 @@ def discover_cli_models(
         binary = rt_sys.resolve_cli_binary(exe, which_fn=which_fn, home_dir=home)
         if not binary:
             continue
-        cache_key = (backend, binary, str(home))
+        probed = bool(probe_cli)
+        cache_key = (backend, binary, str(home), probed)
         if use_cache:
             with _PROBE_CACHE_LOCK:
-                hit = _CLI_MODELS_CACHE.get(cache_key)
+                hit = _CLI_MODELS_CACHE.get((backend, binary, str(home), True))
+                if hit is None or now - hit[0] >= _CACHE_TTL_S:
+                    hit = _CLI_MODELS_CACHE.get(cache_key) if not probed else None
                 if hit is not None and now - hit[0] < _CACHE_TTL_S:
                     result[backend] = list(hit[1])
                     continue
-        models = _discover_models_for_backend(backend, binary, home, run_fn=run_fn, probe_cli=probe_cli)
+        models = _discover_models_for_backend(backend, binary, home, run_fn=run_fn, probe_cli=probed)
         if use_cache:
             with _PROBE_CACHE_LOCK:
                 _CLI_MODELS_CACHE[cache_key] = (now, list(models))
