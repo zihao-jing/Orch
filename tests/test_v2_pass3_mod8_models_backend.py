@@ -339,6 +339,40 @@ class TestModule8LiveDiscoveredResolution(unittest.TestCase):
                 self.assertEqual(picked.model, "qwen4-max")
                 self.assertEqual(picked.effort, "xhigh")
 
+    def test_probe_cli_false_does_not_poison_probed_cache_and_qoder_skips_header(self):
+        from orch.runtime import accounts as rt_accounts
+
+        rt_accounts.clear_discovery_caches()
+        probed_calls = []
+
+        def fake_run(cmd, timeout):
+            probed_calls.append((list(cmd), timeout))
+            if cmd[1] == "--list-models":
+                return (0, "MODEL\nAuto\nQwen4-Max\nGLM-5.4\nStep-5\n")
+            return (1, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            from orch.runtime import system_status as rt_sys
+            with mock.patch.object(rt_sys, "resolve_cli_binary", side_effect=lambda exe, **kw: "/usr/bin/qodercli" if exe == "qodercli" else None), \
+                 mock.patch.object(rt_accounts, "_default_run_cmd", side_effect=fake_run):
+                unprobed = rt_accounts.discover_cli_models(home_dir=home, probe_cli=False)
+                self.assertEqual([m.model for m in unprobed.get("qoder", [])], ["Qwen4-Max", "auto"])
+                self.assertEqual(probed_calls, [])
+
+                probed = rt_accounts.discover_cli_models(home_dir=home, probe_cli=True)
+                q_models = [m.model for m in probed.get("qoder", [])]
+                self.assertNotIn("MODEL", q_models)
+                self.assertEqual(q_models, ["Auto", "Qwen4-Max", "GLM-5.4", "Step-5"])
+                self.assertEqual(len(probed_calls), 1)
+                self.assertGreaterEqual(probed_calls[0][1], 8.0)
+
+                # Subsequent probe_cli=False reuses warm probed cache without re-running CLI.
+                warm = rt_accounts.discover_cli_models(home_dir=home, probe_cli=False)
+                self.assertEqual([m.model for m in warm.get("qoder", [])], q_models)
+                self.assertEqual(len(probed_calls), 1)
+        rt_accounts.clear_discovery_caches()
+
 
 if __name__ == "__main__":
     unittest.main()
